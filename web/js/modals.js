@@ -162,7 +162,7 @@ export function syncSettingsUI() {
   markSeg("cwdSeg", settings.defaultCwd || DEFAULT_CWD);
   markSeg("defaultThoughtSeg", settings.defaultThoughtLevel || "");
   markSeg("defaultModeSeg", settings.defaultMode || "");
-  markSeg("insertModeSeg", settings.insertMode || "direct");
+  markSeg("insertModeSeg", settings.insertMode || "queue");
   markSeg("enterSendSeg", settings.enterToSend || "auto");
 
   if ($("defaultModelSettingVal")) {

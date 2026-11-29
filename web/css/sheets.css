@@ -800,7 +800,7 @@ body.theme-light .settings-cat-ico.tone-system { color: #1D52BD; }
   width: 100vw;
   max-width: 100vw;
   height: 100vh;
-  height: 100dvh;
+  height: var(--vvh, 100dvh);
   max-height: none;
   border: none;
   border-radius: 0;
@@ -1145,7 +1145,7 @@ body.theme-light .settings-cat-ico.tone-system { color: #1D52BD; }
   width: 100vw;
   max-width: none;
   height: 100vh;
-  height: 100dvh;
+  height: var(--vvh, 100dvh);
   max-height: none;
   border: none;
   border-radius: 0;

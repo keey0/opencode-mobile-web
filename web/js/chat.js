@@ -968,6 +968,13 @@ export function ensureNode(msg, animate) {
 
 let streamDirty = Object.create(null);
 let streamRaf = 0;
+export function cancelPendingStreamFlush() {
+  if (streamRaf) {
+    cancelAnimationFrame(streamRaf);
+    streamRaf = 0;
+  }
+  streamDirty = Object.create(null);
+}
 export function markStreamDirty(id, kind) {
   if (!streamDirty[id]) streamDirty[id] = {};
   streamDirty[id][kind] = true;
@@ -997,6 +1004,7 @@ export function finalizeAssistantMessage(msg) {
 }
 
 export function renderAll() {
+  cancelPendingStreamFlush();
   msgById = Object.create(null);
   state.messages.forEach((m) => { msgById[m.id] = m; });
   $("msgs").innerHTML = "";
@@ -1015,21 +1023,41 @@ export function syncTyping() {
   const streaming = state.messages.some(
     (m) => m.role === "assistant" && m.streaming && (m.text || m.thinking || (m.tools && m.tools.length))
   );
+  const activeRunning = Boolean(state.busy || state.bgRunning || (activeAssistant && activeAssistant.streaming));
   $("typing").classList.toggle("hidden", (!state.busy && !state.bgRunning) || streaming);
-  $("stop").classList.toggle("hidden", !state.busy);
+  const stopBtn = $("stop");
+  if (stopBtn) {
+    stopBtn.classList.toggle("hidden", !activeRunning);
+    stopBtn.classList.toggle("is-stopping", Boolean(state.cancelling));
+    stopBtn.disabled = Boolean(state.cancelling);
+    stopBtn.setAttribute("aria-label", state.cancelling ? "正在停止" : "停止");
+    stopBtn.title = state.cancelling ? "正在停止当前任务…" : "停止当前任务";
+  }
   hooks.updateComposerState();
   hooks.onRefreshHeader();
 }
 
-// ---------- In-App Permission Card ----------
-export function showPermissionCard(params, onDecide) {
+// ---------- In-App Permission Card (Queued, never drops concurrent requests) ----------
+const permissionQueue = [];
+let activePermission = null;
+
+function renderNextPermissionCard() {
   const bar = $("approvalBar");
   if (!bar) return;
+  if (activePermission) return;
+  const next = permissionQueue.shift();
+  if (!next) {
+    bar.classList.add("hidden");
+    return;
+  }
+  activePermission = next;
+  const { params, onDecide } = next;
   bar.innerHTML = "";
   const head = el("div", "approval-head");
   head.innerHTML = svgIcon("alert", 15);
   const tc = params?.toolCall || {};
-  head.appendChild(el("span", null, "请求执行工具：" + (tc.name || tc.kind || "工具")));
+  const qBadge = permissionQueue.length > 0 ? `（另有 ${permissionQueue.length} 项待审批）` : "";
+  head.appendChild(el("span", null, "请求执行工具：" + (tc.name || tc.kind || "工具") + qBadge));
   bar.appendChild(head);
 
   const detail = JSON.stringify(tc.rawInput || tc.args || tc, null, 2).slice(0, 600);
@@ -1041,28 +1069,40 @@ export function showPermissionCard(params, onDecide) {
   const allowAlways = opts.find((o) => o.kind === "allow_always");
   const reject = opts.find((o) => String(o.kind || "").includes("reject"));
 
+  const decide = (optionId) => {
+    activePermission = null;
+    bar.classList.add("hidden");
+    try { onDecide(optionId); } catch {}
+    renderNextPermissionCard();
+  };
+
   if (reject) {
     const b = el("button", "abtn danger", "拒绝");
     b.type = "button";
-    b.addEventListener("click", () => { bar.classList.add("hidden"); onDecide(reject.optionId); });
+    b.addEventListener("click", () => decide(reject.optionId));
     row.appendChild(b);
   }
   if (allowAlways) {
     const b = el("button", "abtn", "始终允许");
     b.type = "button";
-    b.addEventListener("click", () => { bar.classList.add("hidden"); onDecide(allowAlways.optionId); });
+    b.addEventListener("click", () => decide(allowAlways.optionId));
     row.appendChild(b);
   }
   if (allowOnce || opts[0]) {
     const opt = allowOnce || opts[0];
     const b = el("button", "abtn primary", "允许本次");
     b.type = "button";
-    b.addEventListener("click", () => { bar.classList.add("hidden"); onDecide(opt.optionId); });
+    b.addEventListener("click", () => decide(opt.optionId));
     row.appendChild(b);
   }
   bar.appendChild(row);
   bar.classList.remove("hidden");
   forceFollow();
+}
+
+export function showPermissionCard(params, onDecide) {
+  permissionQueue.push({ params, onDecide });
+  renderNextPermissionCard();
 }
 
 // ---------- Attachments ----------

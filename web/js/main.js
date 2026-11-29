@@ -351,17 +351,18 @@ $("btnResetDefaultModel")?.addEventListener("click", () => {
   toast("已恢复跟随服务端默认模型");
 });
 
-function bindSwitch(id, key) {
+function bindSwitch(id, key, onChange) {
   const b = $(id);
   if (!b) return;
   b.addEventListener("click", () => {
     settings[key] = settings[key] === false ? true : !settings[key];
     saveSettings();
     applySettings();
+    if (onChange) onChange(settings[key]);
   });
 }
 bindSwitch("bootRestoreToggle", "bootRestore");
-bindSwitch("autoApproveToggle", "autoApprove");
+bindSwitch("autoApproveToggle", "autoApprove", () => reportClientVisibility(document.visibilityState === "visible"));
 bindSwitch("hapticsToggle", "haptics");
 bindSwitch("wrapToggle", "wrap");
 bindSwitch("expandThinkingToggle", "expandThinking");
@@ -528,7 +529,7 @@ $("input").addEventListener("paste", (e) => {
   if (imgs.length) { e.preventDefault(); addImageFiles(imgs); }
 });
 $("send").addEventListener("click", () => sendPrompt());
-$("stop").addEventListener("click", stopTurn);
+$("stop").addEventListener("click", () => stopTurn());
 
 document.addEventListener("dragover", (e) => e.preventDefault());
 document.addEventListener("drop", (e) => {

@@ -194,12 +194,42 @@ function dismissAndroidNotification(sessionId) {
   execFile(TERMUX_NOTIFY_RM_BIN, [notifId], { timeout: 4000 }, () => {});
 }
 
-// ---- 会话断线续传状态缓存 ----
+// ---- 会话断线续传状态缓存 & 多客户端 RPC 路由 ----
 const MAX_TURN_UPDATES = 20000;
-const pendingPrompts = new Map(); // rpcId -> sessionId
+let bridgeRpcSeq = 0;
+const pendingClientReqs = new Map(); // bridgeRpcId -> { ws, origId, method, sessionId }
+const pendingServerReqs = new Map(); // serverReqId -> { method, sessionId, answered, msg }
+const loadingSessions = new Map();   // sessionId -> Set<ws>
+const sessionContextLimits = new Map(); // sessionId -> number (from ACP usage_update.size)
+const pendingPrompts = new Map(); // bridgeRpcId -> sessionId
 const sessionTurns = new Map();   // sessionId -> turn state
-const pendingPermTimers = new Map();
 let turnSeqCounter = 0;
+
+function addLoadingSession(sid, ws) {
+  if (!sid || !ws) return;
+  let set = loadingSessions.get(sid);
+  if (!set) { set = new Set(); loadingSessions.set(sid, set); }
+  set.add(ws);
+}
+
+function removeLoadingSession(sid, ws) {
+  const set = sid ? loadingSessions.get(sid) : null;
+  if (!set) return;
+  set.delete(ws);
+  if (set.size === 0) loadingSessions.delete(sid);
+}
+
+function cleanupClientTracking(ws) {
+  for (const [sid, set] of loadingSessions.entries()) {
+    set.delete(ws);
+    if (set.size === 0) loadingSessions.delete(sid);
+  }
+  for (const [bid, req] of pendingClientReqs.entries()) {
+    if (req.ws === ws && req.method !== 'session/prompt') {
+      pendingClientReqs.delete(bid);
+    }
+  }
+}
 
 function getOrCreateTurn(sessionId) {
   let t = sessionTurns.get(sessionId);
@@ -378,7 +408,9 @@ function streamRawFile(res, filePath, stat, download = false) {
 function openOcDb() {
   if (!fs.existsSync(OPENCODE_DB_PATH)) return null;
   try {
-    return new DatabaseSync(OPENCODE_DB_PATH, { readOnly: true });
+    const db = new DatabaseSync(OPENCODE_DB_PATH, { readOnly: true, timeout: 3000 });
+    try { db.exec('PRAGMA busy_timeout = 3000'); } catch {}
+    return db;
   } catch (e) {
     log('打开 opencode.db 失败:', e.message);
     return null;
@@ -683,7 +715,7 @@ function readSessionUsage(sid) {
           cacheWriteTokens,
           outputTokens,
           thinkingTokens,
-          responseTokens: Math.max(0, outputTokens - thinkingTokens),
+          responseTokens: outputTokens,
           costUsd: cost,
           hitRate: denom > 0 ? cacheReadTokens / denom : null,
           zeroCacheAlert: false,
@@ -694,12 +726,14 @@ function readSessionUsage(sid) {
     const totalDenom = totalIn + totalCacheRead;
     const promptLength = last ? last.inputTokens + last.cacheReadTokens : 0;
     const contextLength = last ? promptLength + last.outputTokens : 0;
+    const contextLimit = sessionContextLimits.get(sid) || 0;
 
     return {
       ok: true,
       sessionId: sid,
       steps: assistantSteps,
       contextLength,
+      contextLimit,
       promptLength,
       compacted,
       last,
@@ -709,7 +743,7 @@ function readSessionUsage(sid) {
         cacheWriteTokens: totalCacheWrite,
         outputTokens: totalOut,
         thinkingTokens: totalThink,
-        responseTokens: Math.max(0, totalOut - totalThink),
+        responseTokens: totalOut,
         costUsd: Number(totalCost.toFixed(6)),
         hitRate: totalDenom > 0 ? totalCacheRead / totalDenom : null,
         zeroCacheAlerts: 0,
@@ -1123,10 +1157,18 @@ async function openPathExternally(targetPath, isDir, mode) {
 }
 
 // ---- ACP 子进程管理 & 协议桥接 ----
+function sendToClient(ws, obj) {
+  if (!ws || ws.readyState !== 1) return;
+  const text = typeof obj === 'string' ? obj : JSON.stringify(obj);
+  try { ws.send(text); } catch {}
+}
+
 function sendToClients(obj) {
   const text = typeof obj === 'string' ? obj : JSON.stringify(obj);
   for (const c of clients) {
-    if (c.readyState === 1) c.send(text);
+    if (c.readyState === 1) {
+      try { c.send(text); } catch {}
+    }
   }
 }
 
@@ -1144,171 +1186,296 @@ function autoApprovePermission(msg) {
   }
 }
 
-function broadcastUsageUpdate(sid) {
+function broadcastUsageUpdate(sid, targetWs = null) {
   if (!sid) return null;
   const u = readSessionUsage(sid);
   if (u?.ok) {
-    sendToClients({ jsonrpc: '2.0', method: 'oc/usage_update', params: u });
+    const payload = { jsonrpc: '2.0', method: 'oc/usage_update', params: u };
+    if (targetWs) sendToClient(targetWs, payload);
+    else sendToClients(payload);
   }
   return u;
 }
 
-function recordOutgoingLine(line) {
-  let msg;
-  try { msg = JSON.parse(line); } catch { return true; }
+const ACTIVE_STREAM_UPDATES = new Set([
+  'agent_message_chunk',
+  'agent_thought_chunk',
+  'tool_call',
+  'tool_call_update',
+]);
 
-  // 权限请求处理与离线/后台兜底
-  if (msg.id != null && msg.method === 'session/request_permission') {
-    const sid = msg.params?.sessionId || '';
-    if (AUTO_APPROVE_FALLBACK) {
-      if (clients.size === 0) {
-        autoApprovePermission(msg);
-        return false;
-      }
-      const permId = msg.id;
-      const timer = setTimeout(() => {
-        pendingPermTimers.delete(permId);
-        autoApprovePermission(msg);
-      }, 4000);
-      pendingPermTimers.set(permId, timer);
-      return true;
-    }
-    if (!isSessionVisibleInForeground(sid)) {
-      const tc = msg.params?.toolCall || {};
-      sendAndroidNotification({
-        id: `oc-perm-${(sid || 'global').slice(0, 10)}`,
-        title: 'OpenCode · 需要工具授权',
-        content: `请求执行 ${tc.name || tc.kind || '工具'}，点按返回确认`,
-        sessionId: sid,
-        priority: 'max',
-      });
-    }
-    return true;
+function handleOutgoingLine(line) {
+  let msg;
+  try { msg = JSON.parse(line); } catch {
+    sendToClients(line);
+    return;
   }
 
-  // 缓存当前活跃回合的 session/update 增量（供断线续传补齐）
+  // 1. 服务端主动发来的反向请求（如 session/request_permission）
+  if (msg.id != null && msg.method) {
+    if (msg.method === 'session/request_permission') {
+      const sid = msg.params?.sessionId || '';
+      if (clients.size === 0 && AUTO_APPROVE_FALLBACK) {
+        autoApprovePermission(msg);
+        return;
+      }
+      pendingServerReqs.set(msg.id, { method: msg.method, sessionId: sid, answered: false, msg });
+      sendToClients(line);
+      if (!isSessionVisibleInForeground(sid)) {
+        const tc = msg.params?.toolCall || {};
+        sendAndroidNotification({
+          id: `oc-perm-${(sid || 'global').slice(0, 10)}`,
+          title: 'OpenCode · 需要工具授权',
+          content: `请求执行 ${tc.name || tc.kind || '工具'}，点按返回确认`,
+          sessionId: sid,
+          priority: 'max',
+        });
+      }
+      return;
+    }
+    if (clients.size === 0) {
+      if (ocProc && ocProc.stdin.writable) {
+        ocProc.stdin.write(JSON.stringify({
+          jsonrpc: '2.0',
+          id: msg.id,
+          error: { code: -32601, message: 'No active client for ' + msg.method },
+        }) + '\n');
+      }
+      return;
+    }
+    pendingServerReqs.set(msg.id, { method: msg.method, sessionId: msg.params?.sessionId || '', answered: false, msg });
+    sendToClients(line);
+    return;
+  }
+
+  // 2. 服务端对客户端请求的响应（定向还原 origId 仅发给发起客户端，彻底消灭多端撞号串台）
+  if (msg.id != null && !msg.method) {
+    const bridgeId = msg.id;
+    const req = pendingClientReqs.get(bridgeId);
+    if (req) {
+      pendingClientReqs.delete(bridgeId);
+      if (req.method === 'session/load' && req.sessionId) {
+        const loadSid = req.sessionId;
+        const loadWs = req.ws;
+        setTimeout(() => removeLoadingSession(loadSid, loadWs), 250);
+      }
+      if (req.ws && req.ws.readyState === 1) {
+        sendToClient(req.ws, { ...msg, id: req.origId });
+      }
+    }
+
+    if (pendingPrompts.has(bridgeId)) {
+      const sid = pendingPrompts.get(bridgeId);
+      pendingPrompts.delete(bridgeId);
+      const t = getOrCreateTurn(sid);
+      if (t.activePromptIds) t.activePromptIds.delete(bridgeId);
+      if (t.activePromptIds && t.activePromptIds.size > 0) {
+        return;
+      }
+      t.busy = false;
+      t.cancelling = false;
+      t.completedAt = Date.now();
+      t.error = msg.error ? (msg.error.message || JSON.stringify(msg.error)) : null;
+      const stopReason = msg.result?.stopReason || '';
+
+      const usageStats = broadcastUsageUpdate(sid);
+      setTimeout(() => { try { broadcastUsageUpdate(sid); } catch {} }, 600);
+
+      sendToClients({
+        jsonrpc: '2.0',
+        method: 'oc/turn_done',
+        params: {
+          sessionId: sid,
+          turnId: t.turnId || '',
+          seq: t.seq || 0,
+          stopReason,
+          error: t.error,
+          usage: msg.result?.usage || null,
+          usageStats: usageStats?.ok ? usageStats : null,
+        },
+      });
+
+      const durSec = t.startedAt ? Math.round((Date.now() - t.startedAt) / 1000) : 0;
+      if (stopReason === 'cancelled') {
+        // 用户主动停止，不推送错误通知
+      } else if (t.error) {
+        sendAndroidNotification({
+          id: `oc-done-${sid.slice(0, 10)}`,
+          title: 'OpenCode · 任务出错',
+          content: `[${getSessionTitleQuick(sid)}] ${cleanPreview(t.error, 120)}`,
+          sessionId: sid,
+          priority: 'high',
+        });
+      } else if (durSec >= notifyConfig.minDurationSec) {
+        sendAndroidNotification({
+          id: `oc-done-${sid.slice(0, 10)}`,
+          title: 'OpenCode · 回复完成',
+          content: `[${getSessionTitleQuick(sid)}] ${t.lastReplyPreview || `耗时 ${durSec} 秒，已完成回复`}`,
+          sessionId: sid,
+          priority: 'high',
+        });
+      }
+    }
+    return;
+  }
+
+  // 3. 服务端主动推送的 session/update 通知
   if (msg.method === 'session/update' && msg.params?.sessionId && msg.params?.update) {
     lastActivityAt = Date.now();
     const sid = msg.params.sessionId;
+    const upd = msg.params.update;
+
+    if (upd.sessionUpdate === 'usage_update' && Number(upd.size) > 0) {
+      sessionContextLimits.set(sid, Number(upd.size));
+    }
+
     const t = sessionTurns.get(sid);
-    if (t && t.busy) {
-      const { seq, turnId } = appendTurnUpdate(sid, msg.params.update);
+    const loadWaiters = loadingSessions.get(sid);
+
+    // 若会话非忙碌且有客户端正在 session/load 回放历史，仅定向推送给回放客户端，避免污染其他标签页
+    if ((!t || !t.busy) && loadWaiters && loadWaiters.size > 0) {
+      for (const targetWs of loadWaiters) {
+        sendToClient(targetWs, line);
+      }
+      return;
+    }
+
+    // 若收到活跃流式 chunk 但桥接层未标记 busy（例如外部触发或状态恢复），自动拉回 busy 态
+    if ((!t || !t.busy) && ACTIVE_STREAM_UPDATES.has(upd.sessionUpdate)) {
+      const recovered = getOrCreateTurn(sid);
+      recovered.busy = true;
+      if (!recovered.startedAt) recovered.startedAt = Date.now();
+    }
+
+    const curTurn = sessionTurns.get(sid);
+    if (curTurn && curTurn.busy) {
+      const { seq, turnId } = appendTurnUpdate(sid, upd);
       msg.params._seq = seq;
       msg.params._turnId = turnId;
-      return JSON.stringify(msg);
+      sendToClients(msg);
+      return;
     }
-    return true;
+    sendToClients(line);
+    return;
   }
 
-  // session/prompt 返回：结束回合、广播 usage 与 turn_done、发 Android 通知
-  if (msg.id != null && !msg.method && pendingPrompts.has(msg.id)) {
-    const sid = pendingPrompts.get(msg.id);
-    pendingPrompts.delete(msg.id);
-    const t = getOrCreateTurn(sid);
-    if (t.activePromptIds) t.activePromptIds.delete(msg.id);
-    if (t.activePromptIds && t.activePromptIds.size > 0) {
-      return true;
-    }
-    t.busy = false;
-    t.completedAt = Date.now();
-    t.error = msg.error ? (msg.error.message || JSON.stringify(msg.error)) : null;
-
-    const usageStats = broadcastUsageUpdate(sid);
-    setTimeout(() => { try { broadcastUsageUpdate(sid); } catch {} }, 600);
-
-    sendToClients({
-      jsonrpc: '2.0',
-      method: 'oc/turn_done',
-      params: {
-        sessionId: sid,
-        turnId: t.turnId || '',
-        seq: t.seq || 0,
-        error: t.error,
-        usage: msg.result?.usage || null,
-        usageStats: usageStats?.ok ? usageStats : null,
-      },
-    });
-
-    const durSec = t.startedAt ? Math.round((Date.now() - t.startedAt) / 1000) : 0;
-    if (t.error) {
-      sendAndroidNotification({
-        id: `oc-done-${sid.slice(0, 10)}`,
-        title: 'OpenCode · 任务出错',
-        content: `[${getSessionTitleQuick(sid)}] ${cleanPreview(t.error, 120)}`,
-        sessionId: sid,
-        priority: 'high',
-      });
-    } else if (durSec >= notifyConfig.minDurationSec) {
-      sendAndroidNotification({
-        id: `oc-done-${sid.slice(0, 10)}`,
-        title: 'OpenCode · 回复完成',
-        content: `[${getSessionTitleQuick(sid)}] ${t.lastReplyPreview || `耗时 ${durSec} 秒，已完成回复`}`,
-        sessionId: sid,
-        priority: 'high',
-      });
-    }
-  }
-  return true;
+  sendToClients(line);
 }
 
-function recordIncomingLine(line, ws) {
+function handleClientLine(line, ws) {
   let msg;
-  try { msg = JSON.parse(line); } catch { return { forward: true }; }
+  try { msg = JSON.parse(line); } catch { return; }
 
   if (msg.method === 'oc/ping' || msg.method === 'agy/ping') {
-    return { forward: false, pingId: msg.id ?? null, pongMethod: msg.method === 'agy/ping' ? 'agy/pong' : 'oc/pong' };
+    sendToClient(ws, {
+      jsonrpc: '2.0',
+      id: msg.id ?? null,
+      method: msg.method === 'agy/ping' ? 'agy/pong' : 'oc/pong',
+    });
+    return;
   }
+
   if (msg.method === 'oc/client_state' || msg.method === 'agy/client_state') {
     if (ws) {
       const prevSid = ws.activeSessionId;
       if (typeof msg.params?.visible === 'boolean') ws.clientVisible = msg.params.visible;
       if (typeof msg.params?.sessionId === 'string') ws.activeSessionId = msg.params.sessionId;
+      if (typeof msg.params?.autoApprove === 'boolean') ws.autoApprove = msg.params.autoApprove;
       if (ws.clientVisible && ws.activeSessionId) {
         dismissAndroidNotification(ws.activeSessionId);
       }
       if (ws.activeSessionId && ws.activeSessionId !== prevSid) {
-        broadcastUsageUpdate(ws.activeSessionId);
+        broadcastUsageUpdate(ws.activeSessionId, ws);
       }
     }
-    return { forward: false, silent: true };
+    return;
   }
 
-  // 前端响应权限弹窗时取消兜底定时器
-  if (msg.id != null && !msg.method && msg.result) {
-    const pt = pendingPermTimers.get(msg.id);
-    if (pt) {
-      clearTimeout(pt);
-      pendingPermTimers.delete(msg.id);
-    }
+  // 客户端回复服务端反向请求（如 session/request_permission）：去重后只转发首份回包
+  if (msg.id != null && !msg.method) {
+    const entry = pendingServerReqs.get(msg.id);
+    if (!entry || entry.answered) return;
+    entry.answered = true;
+    pendingServerReqs.delete(msg.id);
+    if (ocProc && ocProc.stdin.writable) ocProc.stdin.write(line + '\n');
+    return;
   }
 
   lastActivityAt = Date.now();
-  if (msg.id != null && msg.method === 'session/prompt' && msg.params?.sessionId) {
-    const sid = msg.params.sessionId;
-    const prevTurn = sessionTurns.get(sid);
-    const activePromptIds = prevTurn?.activePromptIds ? new Set(prevTurn.activePromptIds) : new Set();
-    activePromptIds.add(msg.id);
-    pendingPrompts.set(msg.id, sid);
-    sessionTurns.set(sid, {
-      turnId: `${Date.now()}-${++turnSeqCounter}`,
-      busy: true,
-      activePromptIds,
-      startedAt: Date.now(),
-      completedAt: 0,
-      lastReactiveAt: 0,
-      error: null,
-      seq: 0,
-      minSeq: 1,
-      updates: [],
-      lastReplyPreview: '',
-      lastStreamedTail: '',
-    });
-    dismissAndroidNotification(sid);
-  } else if (msg.method === 'session/cancel' && msg.params?.sessionId) {
-    const t = sessionTurns.get(msg.params.sessionId);
-    if (t) t.cancelling = true;
+
+  // session/cancel：按 ACP 规范必须作为无 id 的 JSON-RPC Notification 转发（同时兼容旧前端误发带 id 的请求）
+  if (msg.method === 'session/cancel') {
+    const sid = msg.params?.sessionId || '';
+    if (sid) {
+      const t = sessionTurns.get(sid);
+      if (t) t.cancelling = true;
+      log('转发 session/cancel 通知:', sid);
+    }
+    const notif = { jsonrpc: '2.0', method: 'session/cancel', params: msg.params || {} };
+    if (ocProc && ocProc.stdin.writable) {
+      ocProc.stdin.write(JSON.stringify(notif) + '\n');
+    } else {
+      log('opencode acp 未运行，丢弃 session/cancel');
+    }
+    if (msg.id != null) {
+      sendToClient(ws, { jsonrpc: '2.0', id: msg.id, result: { ok: true } });
+    }
+    return;
   }
-  return { forward: true };
+
+  // 其他无 id Notification：直接透传
+  if (msg.id == null && msg.method) {
+    if (ocProc && ocProc.stdin.writable) ocProc.stdin.write(line + '\n');
+    else log('opencode acp 未运行，丢弃一条通知:', msg.method);
+    return;
+  }
+
+  // 带 id 的客户端 RPC 请求：重映射为全局唯一 bridgeId，防止多客户端 ID 撞车
+  if (msg.id != null && msg.method) {
+    if (!ocProc || !ocProc.stdin.writable) {
+      log('opencode acp 未运行，拒绝请求:', msg.method);
+      sendToClient(ws, {
+        jsonrpc: '2.0',
+        id: msg.id,
+        error: { code: -32000, message: 'opencode acp 尚未就绪，请稍后重试' },
+      });
+      return;
+    }
+    const bridgeId = ++bridgeRpcSeq;
+    const sid = msg.params?.sessionId || '';
+    pendingClientReqs.set(bridgeId, { ws, origId: msg.id, method: msg.method, sessionId: sid });
+
+    if (msg.method === 'session/load' && sid) {
+      addLoadingSession(sid, ws);
+    } else if (msg.method === 'session/prompt' && sid) {
+      pendingPrompts.set(bridgeId, sid);
+      const prevTurn = sessionTurns.get(sid);
+      if (prevTurn && prevTurn.busy) {
+        if (!prevTurn.activePromptIds) prevTurn.activePromptIds = new Set();
+        prevTurn.activePromptIds.add(bridgeId);
+      } else {
+        sessionTurns.set(sid, {
+          turnId: `${Date.now()}-${++turnSeqCounter}`,
+          busy: true,
+          cancelling: false,
+          activePromptIds: new Set([bridgeId]),
+          startedAt: Date.now(),
+          completedAt: 0,
+          lastReactiveAt: 0,
+          error: null,
+          seq: 0,
+          minSeq: 1,
+          updates: [],
+          lastReplyPreview: '',
+          lastStreamedTail: '',
+        });
+      }
+      dismissAndroidNotification(sid);
+    }
+
+    const forwarded = { ...msg, id: bridgeId };
+    ocProc.stdin.write(JSON.stringify(forwarded) + '\n');
+  }
 }
 
 function startOpenCodeAcp() {
@@ -1326,12 +1493,7 @@ function startOpenCodeAcp() {
     while ((idx = ocBuf.indexOf('\n')) >= 0) {
       const line = ocBuf.slice(0, idx).trim();
       ocBuf = ocBuf.slice(idx + 1);
-      if (line) {
-        const out = recordOutgoingLine(line);
-        if (out !== false) {
-          sendToClients(typeof out === 'string' ? out : line);
-        }
-      }
+      if (line) handleOutgoingLine(line);
     }
   });
 
@@ -1343,14 +1505,25 @@ function startOpenCodeAcp() {
   child.on('exit', (code, sig) => {
     log('opencode acp 退出 code=' + code + ' sig=' + sig);
     ocProc = null;
-    for (const timer of pendingPermTimers.values()) clearTimeout(timer);
-    pendingPermTimers.clear();
+    pendingServerReqs.clear();
+    loadingSessions.clear();
+    for (const [bid, req] of pendingClientReqs.entries()) {
+      pendingClientReqs.delete(bid);
+      if (req.ws && req.ws.readyState === 1) {
+        sendToClient(req.ws, {
+          jsonrpc: '2.0',
+          id: req.origId,
+          error: { code: -32000, message: 'opencode acp 进程意外退出 (code=' + code + ', sig=' + sig + ')' },
+        });
+      }
+    }
     for (const [rpcId, sid] of pendingPrompts.entries()) {
       pendingPrompts.delete(rpcId);
       const t = getOrCreateTurn(sid);
       if (t.activePromptIds) t.activePromptIds.clear();
       if (t.busy) {
         t.busy = false;
+        t.cancelling = false;
         t.completedAt = Date.now();
         t.error = 'opencode acp 进程意外退出 (code=' + code + ', sig=' + sig + ')';
         sendToClients({
@@ -1374,8 +1547,14 @@ startOpenCodeAcp();
 
 // ---- HTTP 服务 ----
 const httpServer = http.createServer(async (req, res) => {
-  const urlObj = new URL(req.url || '/', 'http://127.0.0.1:' + WEB_PORT);
-  const pathname = decodeURIComponent(urlObj.pathname);
+  let urlObj;
+  let pathname;
+  try {
+    urlObj = new URL(req.url || '/', 'http://127.0.0.1:' + WEB_PORT);
+    pathname = decodeURIComponent(urlObj.pathname);
+  } catch {
+    return sendJson(res, 400, { ok: false, error: '非法请求路径或 URL 编码' });
+  }
   const isApi = pathname.startsWith('/api/');
   const isPost = req.method === 'POST';
 
@@ -1634,8 +1813,9 @@ const httpServer = http.createServer(async (req, res) => {
   // 静态资源托管
   let rel = pathname;
   if (rel === '/' || rel === '') rel = '/index.html';
-  const file = path.join(WEB_DIR, path.normalize(rel).replace(/^(\.\.[/\\])+/, ''));
-  if (!file.startsWith(WEB_DIR) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
+  const webRoot = path.resolve(WEB_DIR);
+  const file = path.resolve(webRoot, '.' + path.normalize('/' + rel));
+  if ((file !== webRoot && !file.startsWith(webRoot + path.sep)) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('not found');
     return;
@@ -1659,11 +1839,27 @@ function splitJsonLines(text) {
   }
 }
 
+function onClientDisconnect(ws) {
+  const wasIn = clients.delete(ws);
+  cleanupClientTracking(ws);
+  if (wasIn) log('客户端断开，当前 ' + clients.size + ' 个');
+  if (clients.size === 0 && AUTO_APPROVE_FALLBACK) {
+    for (const [reqId, entry] of pendingServerReqs.entries()) {
+      if (!entry.answered && entry.method === 'session/request_permission') {
+        entry.answered = true;
+        pendingServerReqs.delete(reqId);
+        autoApprovePermission(entry.msg);
+      }
+    }
+  }
+}
+
 function attachWsHandlers(ws, label) {
   ws.missedPongs = 0;
   ws.lastSeenAt = Date.now();
   ws.clientVisible = true;
   ws.activeSessionId = '';
+  ws.autoApprove = true;
   ws.on('pong', () => { ws.missedPongs = 0; ws.lastSeenAt = Date.now(); });
   clients.add(ws);
   log(label + '，当前 ' + clients.size + ' 个');
@@ -1674,19 +1870,11 @@ function attachWsHandlers(ws, label) {
     const text = data.toString('utf8').trim();
     if (!text) return;
     for (const line of splitJsonLines(text)) {
-      const info = recordIncomingLine(line, ws);
-      if (!info.forward) {
-        if (!info.silent && ws.readyState === 1) {
-          ws.send(JSON.stringify({ jsonrpc: '2.0', id: info.pingId, method: info.pongMethod || 'oc/pong' }));
-        }
-        continue;
-      }
-      if (ocProc && ocProc.stdin.writable) ocProc.stdin.write(line + '\n');
-      else log('opencode acp 未运行，丢弃一条请求');
+      handleClientLine(line, ws);
     }
   });
-  ws.on('close', () => { clients.delete(ws); log('客户端断开，当前 ' + clients.size + ' 个'); });
-  ws.on('error', () => clients.delete(ws));
+  ws.on('close', () => onClientDisconnect(ws));
+  ws.on('error', () => onClientDisconnect(ws));
 }
 
 const wss = new WebSocketServer({ server: httpServer, path: '/acp' });

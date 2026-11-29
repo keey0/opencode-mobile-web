@@ -89,12 +89,14 @@ const IMG_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|ico|avif|svg)$/i;
 
 function fmtInline(s) {
   let b = esc(s);
+  const codeTokens = [];
   b = b.replace(/`([^`\n]+)`/g, (_m, inner) => {
     const raw = inner.replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'");
-    if (DOC_EXT_RE.test(raw) && !raw.includes("..")) {
-      return `<code class="doc-code-link" role="button" tabindex="0" data-doc-path="${esc(raw)}" title="在侧栏打开">${inner}</code>`;
-    }
-    return `<code>${inner}</code>`;
+    const html = (DOC_EXT_RE.test(raw) && !raw.includes(".."))
+      ? `<code class="doc-code-link" role="button" tabindex="0" data-doc-path="${esc(raw)}" title="在侧栏打开">${inner}</code>`
+      : `<code>${inner}</code>`;
+    const idx = codeTokens.push(html) - 1;
+    return `\u0000CODE${idx}\u0000`;
   });
   b = b.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
   b = b.replace(/(^|[\s(])\*([^*\n]+)\*/g, "$1<em>$2</em>");
@@ -109,13 +111,17 @@ function fmtInline(s) {
     return `<span class="md-img-card" role="button" tabindex="0" data-doc-path="${esc(p)}" title="点击在侧栏查看大图"><img class="md-inline-img" src="${esc(rawSrc)}" alt="${alt}" loading="lazy">${cap}</span>`;
   });
   b = b.replace(/\[([^\]]+)\]\(((?:https?|file):\/\/[^\s)]+)\)/g, (_m, label, url) => {
-    if (url.startsWith("file://")) {
-      const p = decodeFileUrl(url);
+    const cleanUrl = url.replace(/&amp;/g, "&");
+    if (cleanUrl.startsWith("file://")) {
+      const p = decodeFileUrl(cleanUrl);
       const ico = IMG_EXT_RE.test(p) ? "image" : "file-text";
       return `<button type="button" class="doc-link" data-doc-path="${esc(p)}" title="${esc(p)}">${svgIcon(ico, 12)}<span>${label}</span></button>`;
     }
-    return `<a href="${url}" target="_blank" rel="noreferrer">${label}</a>`;
+    return `<a href="${esc(cleanUrl)}" target="_blank" rel="noreferrer">${label}</a>`;
   });
+  if (codeTokens.length) {
+    b = b.replace(/\u0000CODE(\d+)\u0000/g, (_m, idx) => codeTokens[Number(idx)] || "");
+  }
   return b;
 }
 

@@ -1,4 +1,4 @@
-const CACHE = "oc-shell-v3";
+const CACHE = "oc-shell-v4";
 const SHELL = [
   "/",
   "/index.html",
@@ -52,6 +52,6 @@ self.addEventListener("fetch", (e) => {
         }
         return res;
       })
-      .catch(() => caches.match(req).then((hit) => hit || caches.match("/index.html")))
+      .catch(() => caches.match(req).then((hit) => hit || (req.mode === "navigate" ? caches.match("/index.html") : Response.error())))
   );
 });

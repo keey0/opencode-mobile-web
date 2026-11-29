@@ -67,18 +67,21 @@ export function findQuotaForModel(acpModelId) {
   const id = String(acpModelId || "").toLowerCase();
   if (!id) return null;
   const maxTokens = id.includes("gemini") ? 1000000
-    : id.includes("claude") ? 200000
-    : id.includes("deepseek") ? 131072
+    : id.includes("deepseek-v4") || id.includes("deepseek/v4") || id.includes("deepseek-v3.2") ? 1000000
     : id.includes("kimi") ? 262144
-    : id.includes("glm") ? 131072
-    : 131072;
+    : id.includes("claude") ? 200000
+    : id.includes("glm-5") || id.includes("glm-4.7") ? 200000
+    : id.includes("deepseek") ? 128000
+    : id.includes("glm") ? 128000
+    : 200000;
   return { maxTokens };
 }
 
 export function activeMaxTokens() {
-  if (state.usage && state.usage.size) return state.usage.size;
+  if (state.usage && state.usage.size > 0) return state.usage.size;
+  if (state.usageStats && state.usageStats.contextLimit > 0) return state.usageStats.contextLimit;
   const hit = findQuotaForModel(activeModelId());
-  return hit?.maxTokens || 131072;
+  return hit?.maxTokens || 200000;
 }
 
 export function renderConsoleQuota(hooks = {}) {

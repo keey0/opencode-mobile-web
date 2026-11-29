@@ -4,7 +4,7 @@ import {
   nextId, ensureNode as ensureNodeDirect, getActiveAssistant, setActiveAssistant, getNode, registerMsg,
   appendAssistantTextPart, appendAssistantToolPart, syncTimelineParts,
   syncAssistantVisibility, extractToolOutput, extractToolInput, extractToolSummary, extractToolDiff,
-  markStreamDirty, flushStream, finalizeAssistantMessage, renderAll, syncTyping,
+  markStreamDirty, flushStream, cancelPendingStreamFlush, finalizeAssistantMessage, renderAll, syncTyping,
   forceFollow, maybeFollow, showPermissionCard, renderTray, updateCompactMsg, isCompactText, removeMsgDOM
 } from "./chat.js";
 import { refreshHeader, renderModelSheet, renderAttachMenu, renderQuotaView, renderSettingsSystem, renderSettingsExtensions, renderSessionFilters, renderSessionsDrawer, syncSettingsUI, renderUsageStrip } from "./modals.js";
@@ -27,6 +27,7 @@ let replayUser = null;
 let suggestTimer = null;
 let turnStartedAt = 0;
 let screenWakeLockSentinel = null;
+let cancelFallbackTimer = null;
 let promptSeq = 0;
 const inFlightPrompts = new Map(); // sessionId -> Set<number>
 
@@ -102,7 +103,11 @@ export function reportClientVisibility(visible) {
       ws.send(JSON.stringify({
         jsonrpc: "2.0",
         method: "oc/client_state",
-        params: { visible: isVis, sessionId: state.sessionId || "" },
+        params: {
+          visible: isVis,
+          sessionId: state.sessionId || "",
+          autoApprove: settings.autoApprove !== false,
+        },
       }));
     } catch {}
   }
@@ -237,6 +242,16 @@ function sendRpcReply(id, result) {
   ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
 }
 
+export function sendNotification(method, params) {
+  if (!ws || ws.readyState !== 1) return false;
+  try {
+    ws.send(JSON.stringify({ jsonrpc: "2.0", method, params: params || {} }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function fetchQuota(force = false) {
   return fetch("/api/providers" + (force ? "?force=1" : ""), { cache: "no-store" })
     .then((r) => r.json())
@@ -346,10 +361,14 @@ function handleIncoming(msg) {
       state.bgTaskCount = Number(tp.bgTaskCount || state.bgTaskCount || 1);
     }
 
-    if (state.busy || active || pendingCompact || isReactive) {
+    if (state.busy || state.cancelling || active || pendingCompact || isReactive) {
       const durSec = turnStartedAt ? Math.round((Date.now() - turnStartedAt) / 1000) : 0;
+      const wasCancelled = tp.stopReason === "cancelled" || state.cancelling;
+      clearTimeout(cancelFallbackTimer);
+      cancelFallbackTimer = null;
       if (!stillInFlight) {
         state.busy = false;
+        state.cancelling = false;
         state.disconnectedWhileBusy = false;
       }
       let replyPreview = "";
@@ -372,15 +391,16 @@ function handleIncoming(msg) {
       }
       if (tp.usageStats) {
         applyUsageStats(tp.usageStats);
-      } else if (tp.usage?.totalTokens && !state.usage) {
-        state.usage = { used: tp.usage.totalTokens, size: activeMaxTokens() };
       }
       if (state.sessionId) fetchSessionUsage(state.sessionId);
       syncTyping();
       syncScreenWakeLock();
       refreshHeader();
       haptic(15);
-      if (tp.error || isReactive || (!hasBgWait && durSec >= Number(settings.notifyMinSec ?? 10))) {
+      if (wasCancelled && !tp.error && !getSessionQueue(state.sessionId)) {
+        toast("已停止当前任务");
+      }
+      if (!wasCancelled && (tp.error || isReactive || (!hasBgWait && durSec >= Number(settings.notifyMinSec ?? 10)))) {
         notifyBrowserDone({
           title: tp.error
             ? "OpenCode · 任务出错"
@@ -468,7 +488,12 @@ function renderTelemetryBar() {
 function applySessionUpdateBody(u) {
   const kind = u.sessionUpdate;
   if (kind === "config_option_update") {
+    const prevModel = getConfigOption("model")?.currentValue || "";
     if (u.configOptions) state.configOptions = u.configOptions;
+    const nextModel = getConfigOption("model")?.currentValue || "";
+    if (prevModel && nextModel && prevModel !== nextModel && state.usage) {
+      state.usage.size = 0;
+    }
     refreshHeader();
     if (!$("sheet").classList.contains("hidden")) renderModelSheet();
     if (!$("attachSheet").classList.contains("hidden")) renderAttachMenu();
@@ -485,12 +510,18 @@ function applySessionUpdateBody(u) {
     return;
   }
   if (kind === "usage_update") {
-    state.usage = { used: u.used || 0, size: u.size || activeMaxTokens() };
+    const reportedSize = Number(u.size) > 0 ? Number(u.size) : (state.usage?.size || 0);
+    state.usage = { used: u.used || 0, size: reportedSize };
     refreshHeader();
     return;
   }
 
   if (kind === "agent_thought_chunk" || kind === "agent_message_chunk") {
+    if (!turnReplayLoop && !state.replaying && !state.busy) {
+      state.busy = true;
+      syncTyping();
+      syncScreenWakeLock();
+    }
     let active = getActiveAssistant();
     if (!active) {
       active = { id: nextId("a"), role: "assistant", text: "", thinking: "", tools: [], parts: [], streaming: true, modelName: activeModelName() };
@@ -522,6 +553,11 @@ function applySessionUpdateBody(u) {
   }
 
   if (kind === "tool_call" || kind === "tool_call_update") {
+    if (!turnReplayLoop && !state.replaying && !state.busy) {
+      state.busy = true;
+      syncTyping();
+      syncScreenWakeLock();
+    }
     let active = getActiveAssistant();
     if (!active) {
       active = { id: nextId("a"), role: "assistant", text: "", thinking: "", tools: [], parts: [], streaming: true, modelName: activeModelName() };
@@ -580,7 +616,7 @@ function handleReplayUpdate(u) {
     return;
   }
   if (kind === "usage_update") {
-    state.usage = { used: u.used || 0, size: u.size || activeMaxTokens() };
+    state.usage = { used: u.used || 0, size: Number(u.size) > 0 ? Number(u.size) : (state.usage?.size || 0) };
     return;
   }
   if (kind === "user_message_chunk") {
@@ -648,7 +684,10 @@ function applyUsageStats(u) {
   if (u.sessionId && state.sessionId && u.sessionId !== state.sessionId) return;
   state.usageStats = u;
   if (u.contextLength > 0) {
-    state.usage = { used: u.contextLength, size: activeMaxTokens() };
+    const knownSize = Number(u.contextLimit) > 0
+      ? Number(u.contextLimit)
+      : (state.usage?.size > 0 ? state.usage.size : 0);
+    state.usage = { used: u.contextLength, size: knownSize };
   }
   if (u.compacted && !state.loadingSession && !state.replaying) {
     const runningCompact = !state.busy
@@ -900,9 +939,10 @@ function updateCachedSessionOnDone(sid, { error = null, usage = null, usageStats
   });
   if (usageStats?.ok) {
     cached.usageStats = { ...usageStats };
-    if (usageStats.contextLength > 0) cached.usage = { used: usageStats.contextLength, size: activeMaxTokens() };
-  } else if (usage?.totalTokens && !cached.usage) {
-    cached.usage = { used: usage.totalTokens, size: activeMaxTokens() };
+    if (usageStats.contextLength > 0) {
+      const sz = Number(usageStats.contextLimit) > 0 ? Number(usageStats.contextLimit) : (cached.usage?.size || 0);
+      cached.usage = { used: usageStats.contextLength, size: sz };
+    }
   }
   if (changed) cached.cachedAt = Date.now();
 }
@@ -936,6 +976,10 @@ export async function loadSession(sessionId, cwd, title) {
     autoResizeInput();
   }
   saveCurrentSessionCache();
+  cancelPendingStreamFlush();
+  clearTimeout(cancelFallbackTimer);
+  cancelFallbackTimer = null;
+  state.cancelling = false;
   finishReplaySettle();
   const myToken = ++loadToken;
   const targetCwd = cwd || DEFAULT_CWD;
@@ -1128,6 +1172,10 @@ export function newSession(cwd) {
     autoResizeInput();
   }
   saveCurrentSessionCache();
+  cancelPendingStreamFlush();
+  clearTimeout(cancelFallbackTimer);
+  cancelFallbackTimer = null;
+  state.cancelling = false;
   state.queuedPrompt = null;
   renderQueueBar();
   updateComposerState();
@@ -1166,8 +1214,11 @@ export function newSession(cwd) {
 export async function deleteSession(sessionId) {
   if (!sessionId) return false;
   try {
+    sendNotification("session/cancel", { sessionId });
     await rpc("session/delete", { sessionId }, 8000);
     sessionCache.delete(sessionId);
+    state.queuedPrompts.delete(sessionId);
+    inFlightPrompts.delete(sessionId);
     state.sessions = state.sessions.filter((s) => s.sessionId !== sessionId);
     settings.pinnedSessions = (settings.pinnedSessions || []).filter((id) => id !== sessionId);
     saveSettings();
@@ -1189,6 +1240,7 @@ export function setConfigOption(configId, value) {
   if (!state.sessionId) return;
   rpc("session/set_config_option", { sessionId: state.sessionId, configId, value }).then((res) => {
     if (res?.configOptions) state.configOptions = res.configOptions;
+    if (configId === "model" && state.usage) state.usage.size = 0;
     refreshHeader();
     if (!$("sheet").classList.contains("hidden")) renderModelSheet();
     if (!$("attachSheet").classList.contains("hidden")) renderAttachMenu();
@@ -1382,7 +1434,7 @@ export function connect(forceRestart = false) {
     clearTimeout(pongWatchTimer);
     rpc("initialize", {
       protocolVersion: 1,
-      clientCapabilities: { fs: { readTextFile: true, writeTextFile: true }, terminal: true },
+      clientCapabilities: {},
     }, 8000).then((res) => {
       state.connected = true;
       state.agentInfo = res?.agentInfo || null;
@@ -1440,9 +1492,13 @@ export function connect(forceRestart = false) {
   };
   ws.onclose = () => {
     clearTimeout(pongWatchTimer);
+    clearTimeout(cancelFallbackTimer);
+    cancelFallbackTimer = null;
     ws = null;
     state.connected = false;
+    state.cancelling = false;
     if (state.busy || state.bgWaiting || state.bgRunning) state.disconnectedWhileBusy = true;
+    inFlightPrompts.clear();
     pendingRpc.forEach((p, id) => {
       if (p.timer) clearTimeout(p.timer);
       if (p.method === "session/prompt") pendingRpc.delete(id);
@@ -1518,7 +1574,10 @@ export function renderQueueBar() {
   const q = getSessionQueue(state.sessionId);
   state.queuedPrompt = q;
   bar.classList.toggle("hidden", !q);
-  if (q) txt.textContent = q.rawText || (q.thumbs?.length ? `[${q.thumbs.length} 张图片]` : "待发送消息");
+  if (q) {
+    const body = q.rawText || (q.thumbs?.length ? `[${q.thumbs.length} 张图片]` : "待发送消息");
+    txt.textContent = q.interrupt ? `正在停止当前回答，随后发送：${body}` : body;
+  }
 }
 
 export function cancelQueuedPrompt(restoreToInput = false) {
@@ -1566,12 +1625,12 @@ export function updateComposerState() {
         sendBtn.title = showDuringBusy ? "本轮完成后自动发送" : "发送";
         sendBtn.disabled = !canSendNow || Boolean(curQ);
       } else {
-        const showDuringBusy = Boolean(hasText || hasReadyAtt);
+        const showDuringBusy = Boolean(!curQ && (hasText || hasReadyAtt));
         sendBtn.classList.toggle("hidden", !showDuringBusy);
         sendBtn.classList.toggle("is-queued", false);
-        sendBtn.setAttribute("aria-label", "直接插入");
-        sendBtn.title = "直接插入当前对话发送";
-        sendBtn.disabled = !canSendNow;
+        sendBtn.setAttribute("aria-label", "打断并发送");
+        sendBtn.title = "停止当前回答并立即发送新消息";
+        sendBtn.disabled = !canSendNow || Boolean(curQ);
       }
     } else {
       sendBtn.classList.remove("hidden", "is-queued");
@@ -1655,23 +1714,29 @@ export function sendPrompt(overrideText, opts = {}) {
       toast("当前有任务运行中，请等待完成", "warn");
       return false;
     }
-    if (settings.insertMode === "queue") {
-      if (getSessionQueue(state.sessionId)) {
-        toast("当前会话已有 1 条排队消息，可先编辑或取消", "warn");
-        return false;
-      }
-      setSessionQueue(state.sessionId, { rawText, fullText, promptBlocks, thumbs, isCompact: false, refillMsgId });
-      input.value = "";
-      saveDraft(state.sessionId, "");
-      autoResizeInput();
-      state.pendingAttachments = [];
-      renderTray();
-      renderQueueBar();
-      updateComposerState();
-      haptic(8);
-      toast("已排队，当前回答完成后自动发送");
-      return true;
+    if (getSessionQueue(state.sessionId)) {
+      toast("当前会话已有 1 条待发送消息，可先编辑或取消", "warn");
+      return false;
     }
+    const isInterrupt = settings.insertMode !== "queue";
+    setSessionQueue(state.sessionId, {
+      rawText, fullText, promptBlocks, thumbs, isCompact: false, refillMsgId, interrupt: isInterrupt,
+    });
+    input.value = "";
+    saveDraft(state.sessionId, "");
+    autoResizeInput();
+    state.pendingAttachments = [];
+    renderTray();
+    renderQueueBar();
+    updateComposerState();
+    haptic(8);
+    if (isInterrupt) {
+      stopTurn({ silentToast: true });
+      toast("正在停止当前回答，随后自动发送新消息");
+    } else {
+      toast("已排队，当前回答完成后自动发送");
+    }
+    return true;
   }
 
   if (!bypassInput) {
@@ -1735,8 +1800,14 @@ function dispatchPromptPayload({ rawText, fullText, promptBlocks, thumbs, isComp
       return;
     }
     const wasBusy = state.busy;
+    const wasCancelled = res?.stopReason === "cancelled" || state.cancelling;
+    clearTimeout(cancelFallbackTimer);
+    cancelFallbackTimer = null;
     const durSec = turnStartedAt ? Math.round((Date.now() - turnStartedAt) / 1000) : 0;
-    if (!stillBusy) state.busy = false;
+    if (!stillBusy) {
+      state.busy = false;
+      state.cancelling = false;
+    }
     const active = getActiveAssistant();
     let replyPreview = "";
     if (active && !stillBusy) {
@@ -1749,16 +1820,16 @@ function dispatchPromptPayload({ rawText, fullText, promptBlocks, thumbs, isComp
       updateCompactMsg(uMsg);
       toast("上下文已压缩");
     }
-    if (res?.usage?.totalTokens && !state.usage) {
-      state.usage = { used: res.usage.totalTokens, size: activeMaxTokens() };
-    }
     saveCurrentSessionCache();
     syncTyping();
     syncScreenWakeLock();
     refreshHeader();
     if (wasBusy && !stillBusy) {
       haptic(15);
-      if (!state.bgWaiting && !state.bgRunning && durSec >= Number(settings.notifyMinSec ?? 10)) {
+      if (wasCancelled && !getSessionQueue(sid)) {
+        toast("已停止当前任务");
+      }
+      if (!wasCancelled && !state.bgWaiting && !state.bgRunning && durSec >= Number(settings.notifyMinSec ?? 10)) {
         notifyBrowserDone({
           title: "OpenCode · 回复完成",
           body: replyPreview || (state.sessionTitle || "已完成回复"),
@@ -1782,7 +1853,12 @@ function dispatchPromptPayload({ rawText, fullText, promptBlocks, thumbs, isComp
       updateCachedSessionOnDone(sid, { isCompact, msgId: uMsg.id, error: err?.message || "请求中断" });
       return;
     }
-    if (!stillBusy) state.busy = false;
+    clearTimeout(cancelFallbackTimer);
+    cancelFallbackTimer = null;
+    if (!stillBusy) {
+      state.busy = false;
+      state.cancelling = false;
+    }
     const active = getActiveAssistant();
     const uStillPresent = state.messages.includes(uMsg);
     if (active && !stillBusy) {
@@ -1797,6 +1873,12 @@ function dispatchPromptPayload({ rawText, fullText, promptBlocks, thumbs, isComp
     } else if (/waiting for a permission/i.test(String(err?.message || ""))) {
       toast("当前正在等待授权或提问确认，请先处理后再插入消息", "warn");
     } else if (uStillPresent) {
+      if (rawText && $("input") && !$("input").value.trim()) {
+        $("input").value = rawText;
+        saveDraft(sid, rawText);
+        autoResizeInput();
+        updateComposerState();
+      }
       toast("发送失败: " + err.message, "error");
     }
     saveCurrentSessionCache();
@@ -1813,10 +1895,37 @@ function dispatchPromptPayload({ rawText, fullText, promptBlocks, thumbs, isComp
   return true;
 }
 
-export function stopTurn() {
-  if (!state.busy || !state.sessionId) return;
-  rpc("session/cancel", { sessionId: state.sessionId }, 4000).catch(() => {});
-  toast("已发送停止指令");
+export function stopTurn(opts = {}) {
+  const sid = state.sessionId;
+  if (!sid) return false;
+  const active = getActiveAssistant();
+  const canStop = Boolean(state.busy || state.bgRunning || (active && active.streaming));
+  if (!canStop || state.cancelling) return false;
+  if (!state.connected) {
+    toast("连接已断开，重连后可继续停止", "warn");
+    return false;
+  }
+  state.cancelling = true;
+  syncTyping();
+  // ACP 协议规范：session/cancel 必须是无 id 的 JSON-RPC Notification
+  const sent = sendNotification("session/cancel", { sessionId: sid });
+  if (!sent) {
+    state.cancelling = false;
+    syncTyping();
+    toast("停止指令发送失败：WebSocket 未就绪", "error");
+    return false;
+  }
+  if (!opts.silentToast) toast("正在停止当前任务…");
+  clearTimeout(cancelFallbackTimer);
+  cancelFallbackTimer = setTimeout(() => {
+    cancelFallbackTimer = null;
+    if (state.cancelling) {
+      state.cancelling = false;
+      syncTyping();
+      syncTurnAfterReconnect({ silent: true });
+    }
+  }, 3500);
+  return true;
 }
 
 export function hideSuggestMenu() {

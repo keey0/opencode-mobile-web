@@ -1067,6 +1067,14 @@ body.theme-light .send-face { border-color: transparent; }
   transition: transform .16s var(--ease-tactile), background-color .15s;
 }
 .stop-btn:active .stop-face { transform: scale(.9); }
+.stop-btn.is-stopping .stop-face {
+  opacity: .55;
+  animation: stop-pulse 1s ease-in-out infinite;
+}
+@keyframes stop-pulse {
+  0%, 100% { transform: scale(1); opacity: .65; }
+  50% { transform: scale(.92); opacity: .35; }
+}
 
 /* Toast (Datum Floating Pill) */
 .toast {

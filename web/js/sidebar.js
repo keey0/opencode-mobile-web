@@ -845,23 +845,24 @@ function loadTabContent(tab) {
   if (sb.activeTabId === tab.id) renderDocTab(tab);
 
   if (tab.kind === "artifact") {
-    const qs = `sessionId=${encodeURIComponent(tab.sessionId)}&file=${encodeURIComponent(tab.path)}` + (isSvgRaw ? "&rawText=1" : "");
-    fetch(`/api/artifact?${qs}`, { cache: "no-store" })
+    const resolvedPath = tab.diskPath || resolveDocPath(tab.path);
+    const qs = `path=${encodeURIComponent(resolvedPath)}` + (isSvgRaw ? "&rawText=1" : "");
+    fetch(`/api/workspace/read?${qs}`, { cache: "no-store" })
       .then((r) => r.json())
       .then((res) => {
         tab.loading = false;
-        if (!res?.ok) tab.error = res?.error || "读取失败";
+        if (!res?.ok) tab.error = res?.error || "文件不可访问或不存在";
         else {
           if (res.path) tab.diskPath = res.path;
           if (res.size != null) tab.fileSize = res.size;
           if (res.isImage) {
             tab.isImage = true;
-            tab.rawUrl = res.rawUrl || `/api/artifact/raw?sessionId=${encodeURIComponent(tab.sessionId)}&file=${encodeURIComponent(tab.path)}`;
+            tab.rawUrl = res.rawUrl || `/api/workspace/raw?path=${encodeURIComponent(tab.diskPath || resolvedPath)}`;
           } else {
             tab.content = res.content || "";
             if (!isSvgRaw && isImageName(tab.path)) {
               tab.isImage = true;
-              tab.rawUrl = `/api/artifact/raw?sessionId=${encodeURIComponent(tab.sessionId)}&file=${encodeURIComponent(tab.path)}`;
+              tab.rawUrl = `/api/workspace/raw?path=${encodeURIComponent(tab.diskPath || resolvedPath)}`;
             }
           }
         }
@@ -992,8 +993,12 @@ export function initSidebar() {
     renderSidebarBody();
   });
 
+  let rsSearchTimer = null;
   $("rsSearch")?.addEventListener("input", () => {
-    if (sb.activeTabId === "browse") fetchBrowseFiles(sb.browseCwd);
+    clearTimeout(rsSearchTimer);
+    rsSearchTimer = setTimeout(() => {
+      if (sb.activeTabId === "browse") fetchBrowseFiles(sb.browseCwd);
+    }, 180);
   });
   $("rsFilterMd")?.addEventListener("click", () => {
     sb.onlyMd = !sb.onlyMd;

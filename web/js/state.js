@@ -25,7 +25,7 @@ export const DEFAULT_SETTINGS = {
   wrap: true,
   expandThinking: false,
   autoCollapseTools: true,
-  insertMode: "direct",
+  insertMode: "queue",
   enterToSend: "auto",
   haptics: false,
   bootRestore: true,
@@ -58,7 +58,7 @@ export function loadSettings() {
     if (!Array.isArray(merged.customWorkspaces)) merged.customWorkspaces = [];
     if (!Array.isArray(merged.pinnedSessions)) merged.pinnedSessions = [];
     if (merged.collapsedProviders !== null && !Array.isArray(merged.collapsedProviders)) merged.collapsedProviders = null;
-    if (!["direct", "queue"].includes(merged.insertMode)) merged.insertMode = "direct";
+    if (!["direct", "queue"].includes(merged.insertMode)) merged.insertMode = "queue";
     if (!["auto", "button", "always"].includes(merged.enterToSend)) merged.enterToSend = "auto";
     try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(merged)); } catch {}
     return merged;
@@ -82,6 +82,7 @@ export function resetSettingsToDefault() {
 export const state = {
   connected: false,
   busy: false,
+  cancelling: false,
   bgWaiting: false,
   bgRunning: false,
   bgTaskCount: 0,
