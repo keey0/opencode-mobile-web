@@ -1,0 +1,32 @@
+{
+  "name": "opencode-mobile-web",
+  "version": "1.0.0",
+  "description": "Mobile-first PWA Web Workbench for OpenCode ACP on Android Termux, featuring curated art themes (Morandi, Nordic Minimal, Liquid Glass, Art Deco).",
+  "type": "module",
+  "private": false,
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "start": "node opencode-bridge.mjs",
+    "termux:start": "./scripts/opencode-mobile start",
+    "termux:restart": "./scripts/opencode-mobile restart",
+    "termux:stop": "./scripts/opencode-mobile stop",
+    "termux:status": "./scripts/opencode-mobile status"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "keywords": [
+    "opencode",
+    "acp",
+    "termux",
+    "android",
+    "pwa",
+    "mobile-web",
+    "ai-coding",
+    "liquid-glass",
+    "morandi"
+  ]
+}
