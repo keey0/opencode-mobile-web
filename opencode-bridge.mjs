@@ -1,1917 +1,1081 @@
 #!/usr/bin/env node
-// OpenCode Mobile Web — Local ACP Bridge & PWA Workbench Backend for Android Termux
-//
-// Endpoints:
-//   HTTP + WS(/acp) 127.0.0.1:4098  <->  static web/ + /health + /api/* + /acp
-//   WS              127.0.0.1:3002  <->  standalone ACP WebSocket port
+// OpenCode Mobile Web：轻量静态托管 + 透明反代（零第三方依赖，纯内置模块）
+// 静态：OCM_DIST_DIR -> http://OCM_HOST:OCM_PORT
+// 反代：/api, /api/*, /auth, /auth/*, /openapi.json -> 上游 OpenCode 服务
+// 安全红线：绝不打印 password / Authorization；autoAuth 仅在回环地址生效。
+
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
-import { fileURLToPath } from 'node:url';
-import { spawn, execFile } from 'node:child_process';
-import { DatabaseSync } from 'node:sqlite';
-import { WebSocketServer } from 'ws';
+import net from 'node:net';
+import zlib from 'node:zlib';
+import { createThinkTranslator } from '/data/data/com.termux/files/home/agent-ui/think-translator.mjs';
 
-const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
-const HOME = os.homedir();
-const WS_PORT = Number(process.env.OPENCODE_ACP_WS_PORT || 3002);
-const WEB_PORT = Number(process.env.OPENCODE_ACP_WEB_PORT || 4098);
-const WEB_DIR = process.env.OPENCODE_ACP_WEB_DIR || path.join(SCRIPT_DIR, 'web');
-const OPENCODE_BIN = process.env.OPENCODE_BIN || (
-  fs.existsSync('/data/data/com.termux/files/usr/bin/opencode')
-    ? '/data/data/com.termux/files/usr/bin/opencode'
-    : 'opencode'
+const VERSION = 'v2.2.5';
+
+const HOST = process.env.OCM_HOST || '127.0.0.1';
+const PORT = Number.parseInt(process.env.OCM_PORT || '4100', 10);
+const DIST_DIR = path.resolve(
+  process.env.OCM_DIST_DIR || path.join(import.meta.dirname, 'web'),
 );
-const OPENCODE_CFG_DIR = path.join(HOME, '.config/opencode');
-const OPENCODE_CFG_FILE = path.join(OPENCODE_CFG_DIR, 'opencode.json');
-const OPENCODE_DB_PATH = path.join(HOME, '.local/share/opencode/opencode.db');
-const DEFAULT_WORKSPACE = process.env.OPENCODE_ACP_DEFAULT_CWD || HOME;
-const AUTO_APPROVE_FALLBACK = process.env.OPENCODE_ACP_AUTO_APPROVE !== '0';
+const SERVICE_JSON = path.resolve(
+  process.env.OCM_SERVICE_JSON || '/data/data/com.termux/files/home/.local/state/opencode/service.json',
+);
+const UPSTREAM_OVERRIDE = process.env.OCM_UPSTREAM || '';
+const AUTO_AUTH_RAW = process.env.OCM_AUTO_AUTH ?? '1';
+
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
+const IS_LOOPBACK = LOOPBACK_HOSTS.has(HOST);
+
+// 安全红线：非回环绑定强制关闭自动注入
+const AUTO_AUTH_REQUESTED = !['0', 'false', 'no', 'off'].includes(String(AUTO_AUTH_RAW).toLowerCase());
+const AUTO_AUTH = AUTO_AUTH_REQUESTED && IS_LOOPBACK;
+
+const HOP_BY_HOP = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+]);
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
   '.mjs': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
-  '.svg': 'image/svg+xml',
   '.json': 'application/json; charset=utf-8',
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.gif': 'image/gif',
-  '.bmp': 'image/bmp',
-  '.avif': 'image/avif',
-  '.ico': 'image/x-icon',
   '.webmanifest': 'application/manifest+json; charset=utf-8',
-  '.md': 'text/markdown; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.wasm': 'application/wasm',
   '.txt': 'text/plain; charset=utf-8',
-  '.log': 'text/plain; charset=utf-8',
-  '.pdf': 'application/pdf',
-  '.mp4': 'video/mp4',
-  '.mp3': 'audio/mpeg',
-  '.wav': 'audio/wav',
-  '.zip': 'application/zip',
 };
 
-const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.avif', '.svg', '.ico']);
-const TERMUX_OPEN_BIN = fs.existsSync('/data/data/com.termux/files/usr/bin/termux-open')
-  ? '/data/data/com.termux/files/usr/bin/termux-open'
-  : 'termux-open';
-const SU_BIN = path.join(HOME, 'bin/su');
+const COMPRESSIBLE = new Set(['.js', '.mjs', '.css', '.html', '.htm', '.svg', '.json', '.map', '.webmanifest', '.txt']);
+const NO_CACHE_FILES = new Set(['index.html', 'sw.js', 'registerSW.js']);
 
-const clients = new Set();
-let ocProc = null;
-let ocBuf = '';
-let restarting = false;
-let restarts = 0;
-const startedAt = Date.now();
-let lastActivityAt = Date.now();
-let cachedVersion = '';
-
-function log(...a) {
-  console.log(new Date().toISOString().slice(11, 19), '[oc-bridge]', ...a);
+function log(...args) {
+  // 注意：调用方只允许传入不含敏感值的字段
+  console.log(new Date().toISOString(), ...args);
 }
 
-// 探一次 opencode 版本号
-execFile(OPENCODE_BIN, ['--version'], { timeout: 3000 }, (err, stdout) => {
-  if (!err && stdout) cachedVersion = String(stdout).trim();
+const translator = createThinkTranslator({
+  log: (...args) => log('[translate]', ...args),
 });
+const TRANSLATE_BODY_LIMIT = 256 * 1024;
 
-// ---- Android 通知配置与派发 ----
-const NOTIFY_CONFIG_DIR = path.join(HOME, '.config/opencode-acp-ui');
-const NOTIFY_CONFIG_FILE = path.join(NOTIFY_CONFIG_DIR, 'notify.json');
-const DEFAULT_NOTIFY_CONFIG = {
-  androidEnabled: true,
-  onlyWhenHidden: true,
-  minDurationSec: 10,
-  sound: true,
-  vibrate: true,
-};
-const TERMUX_NOTIFY_BIN = fs.existsSync('/data/data/com.termux/files/usr/bin/termux-notification')
-  ? '/data/data/com.termux/files/usr/bin/termux-notification'
-  : 'termux-notification';
-const TERMUX_NOTIFY_RM_BIN = fs.existsSync('/data/data/com.termux/files/usr/bin/termux-notification-remove')
-  ? '/data/data/com.termux/files/usr/bin/termux-notification-remove'
-  : 'termux-notification-remove';
-const OPEN_URL_BIN = path.join(HOME, 'bin/open-url');
-const termuxNotifyAvailable = fs.existsSync('/data/data/com.termux/files/usr/bin/termux-notification');
-
-function loadNotifyConfig() {
-  try {
-    if (fs.existsSync(NOTIFY_CONFIG_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(NOTIFY_CONFIG_FILE, 'utf8'));
-      return { ...DEFAULT_NOTIFY_CONFIG, ...(parsed || {}) };
+async function handleTranslateRoute(req, res, pathname) {
+  if (pathname === '/_ocm/translate/config') {
+    if (req.method === 'POST') {
+      try {
+        const body = await readJsonBody(req, 8 * 1024);
+        const saved = translator.saveConfig(body);
+        return sendJson(res, 200, { ok: true, config: saved, status: translator.getStatus() });
+      } catch (e) {
+        return sendJson(res, 400, { ok: false, error: e.message || 'bad_request' });
+      }
     }
-  } catch {}
-  return { ...DEFAULT_NOTIFY_CONFIG };
-}
-
-function saveNotifyConfig(next) {
-  const merged = {
-    androidEnabled: Boolean(next?.androidEnabled ?? notifyConfig.androidEnabled),
-    onlyWhenHidden: Boolean(next?.onlyWhenHidden ?? notifyConfig.onlyWhenHidden),
-    minDurationSec: Math.max(0, Math.min(3600, Number(next?.minDurationSec ?? notifyConfig.minDurationSec) || 0)),
-    sound: Boolean(next?.sound ?? notifyConfig.sound),
-    vibrate: Boolean(next?.vibrate ?? notifyConfig.vibrate),
-  };
-  notifyConfig = merged;
-  try {
-    fs.mkdirSync(NOTIFY_CONFIG_DIR, { recursive: true });
-    fs.writeFileSync(NOTIFY_CONFIG_FILE, JSON.stringify(merged, null, 2), 'utf8');
-  } catch (e) {
-    log('保存通知配置失败:', e.message);
+    return sendJson(res, 200, { ok: true, config: translator.getConfig(), status: translator.getStatus() });
   }
-  return merged;
+
+  if (pathname === '/_ocm/translate/think' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req, TRANSLATE_BODY_LIMIT);
+      const r = await translator.translateSingle({
+        text: body?.text || '',
+        kind: body?.kind === 'tool' ? 'tool' : 'think',
+        sessionId: typeof body?.sessionId === 'string' ? body.sessionId : 'ocm',
+        live: Boolean(body?.live),
+        cacheOnly: Boolean(body?.cacheOnly),
+        priority: Number(body?.priority ?? (body?.kind === 'tool' ? 4 : 30)) || 20,
+        broadcastOnDone: false,
+      });
+      return sendJson(res, 200, r);
+    } catch (e) {
+      return sendJson(res, 400, { ok: false, error: e.message || 'bad_request' });
+    }
+  }
+
+  if (pathname === '/_ocm/translate/pause' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req, 8 * 1024).catch(() => ({}));
+      const r = translator.cancelQueued({
+        sessionId: typeof body?.sessionId === 'string' ? body.sessionId : '',
+      });
+      return sendJson(res, 200, r);
+    } catch (e) {
+      return sendJson(res, 400, { ok: false, error: e.message || 'bad_request' });
+    }
+  }
+
+  if (pathname === '/_ocm/translate/stream' && req.method === 'POST') {
+    let body;
+    try {
+      body = await readJsonBody(req, TRANSLATE_BODY_LIMIT);
+    } catch (e) {
+      return sendJson(res, 400, { ok: false, error: e.message || 'bad_request' });
+    }
+    const ac = new AbortController();
+    const abortOnDisconnect = () => {
+      if (!res.writableEnded && !ac.signal.aborted) ac.abort();
+    };
+    res.on('close', abortOnDisconnect);
+    if (res.destroyed || req.socket?.destroyed) abortOnDisconnect();
+    res.writeHead(200, {
+      'content-type': 'application/x-ndjson; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      'connection': 'keep-alive',
+      'x-accel-buffering': 'no',
+    });
+    const emit = (obj) => {
+      if (res.writableEnded || res.destroyed) return;
+      try { res.write(JSON.stringify(obj) + '\n'); } catch {}
+    };
+    try {
+      const r = await translator.streamTranslateSegment({
+        text: body?.text || '',
+        contextZh: typeof body?.contextZh === 'string' ? body.contextZh : '',
+        sessionId: typeof body?.sessionId === 'string' ? body.sessionId : 'ocm',
+        signal: ac.signal,
+        onDelta: (delta) => emit({ delta }),
+      });
+      emit({ done: true, ...r });
+    } catch (e) {
+      emit({ done: true, ok: false, error: e.message || 'stream_error' });
+    } finally {
+      if (!res.writableEnded) res.end();
+    }
+    return;
+  }
+
+  if (pathname === '/_ocm/translate/cache-put' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req, TRANSLATE_BODY_LIMIT);
+      const r = translator.saveFinalizedTranslation({
+        kind: body?.kind === 'tool' ? 'tool' : 'think',
+        text: body?.text || '',
+        translation: body?.translation || '',
+        latencyMs: Number(body?.latencyMs || 0),
+        sessionId: typeof body?.sessionId === 'string' ? body.sessionId : 'ocm',
+        broadcastOnDone: false,
+      });
+      return sendJson(res, 200, r);
+    } catch (e) {
+      return sendJson(res, 400, { ok: false, error: e.message || 'bad_request' });
+    }
+  }
+
+  return sendJson(res, 404, { ok: false, error: 'not_found' });
 }
 
-let notifyConfig = loadNotifyConfig();
-const activeNotifIds = new Map();
+/* ---------------- 上游解析与鉴权 ---------------- */
 
-function isSessionVisibleInForeground(sessionId) {
-  const now = Date.now();
-  for (const c of clients) {
-    if (c.readyState !== 1) continue;
-    if (!c.clientVisible) continue;
-    if (now - (c.lastSeenAt || 0) > 120000) continue;
-    if (!sessionId || !c.activeSessionId || c.activeSessionId === sessionId) return true;
+function readServiceJson() {
+  try {
+    const raw = fs.readFileSync(SERVICE_JSON, 'utf8');
+    const data = JSON.parse(raw);
+    return typeof data === 'object' && data ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveUpstream() {
+  // 每次请求动态解析：OCM_UPSTREAM 优先，其次 service.json.url，最后回退 4096
+  let urlStr = UPSTREAM_OVERRIDE;
+  if (!urlStr) {
+    const svc = readServiceJson();
+    if (svc && typeof svc.url === 'string' && svc.url.trim()) urlStr = svc.url.trim();
+  }
+  if (!urlStr) urlStr = 'http://127.0.0.1:4096';
+  try {
+    const u = new URL(urlStr);
+    return {
+      href: urlStr,
+      protocol: u.protocol,
+      hostname: u.hostname.replace(/^\[|\]$/g, ''),
+      port: u.port || (u.protocol === 'https:' ? '443' : '80'),
+      hostHeader: u.host,
+    };
+  } catch {
+    return {
+      href: 'http://127.0.0.1:4096',
+      protocol: 'http:',
+      hostname: '127.0.0.1',
+      port: '4096',
+      hostHeader: '127.0.0.1:4096',
+    };
+  }
+}
+
+// 读取 service.json 里的 password，构造 Basic 头（仅内存，绝不外泄）
+function buildBasicAuthHeader() {
+  if (!AUTO_AUTH) return null;
+  const svc = readServiceJson();
+  const pw = svc && typeof svc.password === 'string' ? svc.password : '';
+  if (!pw) return null;
+  return 'Basic ' + Buffer.from('opencode:' + pw, 'utf8').toString('base64');
+}
+
+function shouldInjectAuth(headers) {
+  if (!AUTO_AUTH) return false;
+  if (headers['authorization']) return false; // 已带凭证，不覆盖
+  return true;
+}
+
+function buildUpstreamHeaders(reqHeaders, upstream) {
+  const out = {};
+  for (const [k, v] of Object.entries(reqHeaders)) {
+    const lk = k.toLowerCase();
+    if (HOP_BY_HOP.has(lk)) continue;
+    if (lk === 'host') continue;
+    out[k] = v;
+  }
+  out.host = upstream.hostHeader;
+  if (shouldInjectAuth(reqHeaders)) {
+    const auth = buildBasicAuthHeader();
+    if (auth) out.authorization = auth;
+  }
+  return out;
+}
+
+/* ---------------- 反代 ---------------- */
+
+const PROXY_PREFIXES = ['/api', '/auth'];
+function isProxyPath(pathname) {
+  if (pathname === '/openapi.json') return true;
+  for (const p of PROXY_PREFIXES) {
+    if (pathname === p || pathname.startsWith(p + '/')) return true;
   }
   return false;
 }
 
-function cleanPreview(text, maxLen = 120) {
-  return String(text || '')
-    .replace(/```[\s\S]*?```/g, '[代码]')
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-    .replace(/[#*_`>]+/g, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, maxLen);
-}
+function proxyHttp(req, res) {
+  const upstream = resolveUpstream();
+  if (upstream.protocol !== 'http:') {
+    res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('上游仅支持 http://（当前配置非 http）\n');
+    return;
+  }
 
-function sendAndroidNotification({ id, title, content, sessionId = '', priority = 'high', force = false }) {
-  return new Promise((resolve) => {
-    if (!termuxNotifyAvailable) return resolve({ ok: false, error: '未检测到 termux-notification' });
-    if (!force && !notifyConfig.androidEnabled) return resolve({ ok: false, skipped: 'disabled' });
-    if (!force && notifyConfig.onlyWhenHidden && isSessionVisibleInForeground(sessionId)) {
-      return resolve({ ok: false, skipped: 'foreground' });
-    }
-    const notifId = id || (sessionId ? `oc-done-${sessionId.slice(0, 10)}` : 'oc-general');
-    const url = sessionId
-      ? `http://127.0.0.1:${WEB_PORT}/?session=${encodeURIComponent(sessionId)}`
-      : `http://127.0.0.1:${WEB_PORT}/`;
-    const actionCmd = fs.existsSync(OPEN_URL_BIN)
-      ? `${OPEN_URL_BIN} "${url}"`
-      : `termux-open-url "${url}"`;
-    const cliArgs = [
-      '-i', notifId,
-      '-t', String(title || 'OpenCode'),
-      '-c', String(content || '任务状态更新'),
-      '--group', 'opencode-tasks',
-      '--priority', priority,
-      '--action', actionCmd,
-    ];
-    if (notifyConfig.sound) cliArgs.push('--sound');
-    if (notifyConfig.vibrate) cliArgs.push('--vibrate', '120,80,120');
+  req.socket.setNoDelay(true);
 
-    execFile(TERMUX_NOTIFY_BIN, cliArgs, { timeout: 6000 }, (err) => {
-      if (err) {
-        log('发送 Android 通知失败:', err.message);
-        return resolve({ ok: false, error: err.message });
+  const headers = buildUpstreamHeaders(req.headers, upstream);
+  const proxyReq = http.request(
+    {
+      host: upstream.hostname,
+      port: upstream.port,
+      method: req.method,
+      path: req.url,
+      headers,
+      agent: false,
+    },
+    (proxyRes) => {
+      const outHeaders = {};
+      for (const [k, v] of Object.entries(proxyRes.headers)) {
+        if (HOP_BY_HOP.has(k.toLowerCase())) continue;
+        outHeaders[k] = v;
       }
-      if (sessionId) activeNotifIds.set(sessionId, notifId);
-      resolve({ ok: true, id: notifId });
-    });
+      try {
+        res.writeHead(proxyRes.statusCode || 502, proxyRes.statusMessage, outHeaders);
+        // SSE / 流式：立即冲刷响应头，绝不缓冲
+        if (typeof res.flushHeaders === 'function') res.flushHeaders();
+      } catch {
+        proxyRes.destroy();
+        return;
+      }
+      res.socket?.setNoDelay(true);
+      proxyRes.pipe(res);
+      proxyRes.on('error', () => {
+        try {
+          res.destroy();
+        } catch {}
+      });
+    },
+  );
+
+  proxyReq.on('error', (err) => {
+    if (res.headersSent) {
+      try {
+        res.destroy();
+      } catch {}
+      return;
+    }
+    res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('上游 OpenCode 服务不可达：' + err.code + '\n');
   });
+
+  // 客户端断开 -> 终止上游请求，避免连接泄漏
+  res.on('close', () => {
+    if (!res.writableEnded) proxyReq.destroy();
+  });
+  req.on('aborted', () => proxyReq.destroy());
+  req.on('error', () => proxyReq.destroy());
+
+  req.pipe(proxyReq);
 }
 
-function dismissAndroidNotification(sessionId) {
-  if (!sessionId || !activeNotifIds.has(sessionId)) return;
-  const notifId = activeNotifIds.get(sessionId);
-  activeNotifIds.delete(sessionId);
-  if (!termuxNotifyAvailable) return;
-  execFile(TERMUX_NOTIFY_RM_BIN, [notifId], { timeout: 4000 }, () => {});
-}
-
-// ---- 会话断线续传状态缓存 & 多客户端 RPC 路由 ----
-const MAX_TURN_UPDATES = 20000;
-let bridgeRpcSeq = 0;
-const pendingClientReqs = new Map(); // bridgeRpcId -> { ws, origId, method, sessionId }
-const pendingServerReqs = new Map(); // serverReqId -> { method, sessionId, answered, msg }
-const loadingSessions = new Map();   // sessionId -> Set<ws>
-const sessionContextLimits = new Map(); // sessionId -> number (from ACP usage_update.size)
-const pendingPrompts = new Map(); // bridgeRpcId -> sessionId
-const sessionTurns = new Map();   // sessionId -> turn state
-let turnSeqCounter = 0;
-
-function addLoadingSession(sid, ws) {
-  if (!sid || !ws) return;
-  let set = loadingSessions.get(sid);
-  if (!set) { set = new Set(); loadingSessions.set(sid, set); }
-  set.add(ws);
-}
-
-function removeLoadingSession(sid, ws) {
-  const set = sid ? loadingSessions.get(sid) : null;
-  if (!set) return;
-  set.delete(ws);
-  if (set.size === 0) loadingSessions.delete(sid);
-}
-
-function cleanupClientTracking(ws) {
-  for (const [sid, set] of loadingSessions.entries()) {
-    set.delete(ws);
-    if (set.size === 0) loadingSessions.delete(sid);
+// WebSocket / Upgrade 透明桥接（raw TCP）
+function proxyUpgrade(req, socket, head) {
+  const upstream = resolveUpstream();
+  if (upstream.protocol !== 'http:') {
+    socket.destroy();
+    return;
   }
-  for (const [bid, req] of pendingClientReqs.entries()) {
-    if (req.ws === ws && req.method !== 'session/prompt') {
-      pendingClientReqs.delete(bid);
+
+  socket.setNoDelay(true);
+
+  const headers = buildUpstreamHeaders(req.headers, upstream);
+  headers.connection = 'Upgrade';
+  if (req.headers.upgrade) headers.upgrade = req.headers.upgrade;
+
+  let headText = `${req.method} ${req.url} HTTP/1.1\r\n`;
+  for (const [k, v] of Object.entries(headers)) {
+    if (v === undefined) continue;
+    if (Array.isArray(v)) {
+      for (const item of v) headText += `${k}: ${item}\r\n`;
+    } else {
+      headText += `${k}: ${v}\r\n`;
     }
   }
+  headText += '\r\n';
+
+  const upstreamSocket = net.connect(
+    { host: upstream.hostname, port: Number(upstream.port) },
+    () => {
+      upstreamSocket.setNoDelay(true);
+      upstreamSocket.write(headText);
+      if (head && head.length) upstreamSocket.write(head);
+      upstreamSocket.pipe(socket);
+      socket.pipe(upstreamSocket);
+    },
+  );
+
+  const teardown = () => {
+    upstreamSocket.destroy();
+    socket.destroy();
+  };
+  upstreamSocket.on('error', teardown);
+  socket.on('error', teardown);
+  socket.on('close', () => upstreamSocket.destroy());
+  upstreamSocket.on('close', () => socket.destroy());
 }
 
-function getOrCreateTurn(sessionId) {
-  let t = sessionTurns.get(sessionId);
-  if (!t) {
-    t = {
-      turnId: '',
-      busy: false,
-      startedAt: 0,
-      completedAt: 0,
-      lastReactiveAt: 0,
-      error: null,
-      seq: 0,
-      minSeq: 1,
-      updates: [],
-      lastReplyPreview: '',
-      lastStreamedTail: '',
-      activePromptIds: new Set(),
-    };
-    sessionTurns.set(sessionId, t);
-  }
-  return t;
-}
+/* ---------------- 静态资源 ---------------- */
 
-function appendTurnUpdate(sid, update) {
-  const t = getOrCreateTurn(sid);
-  if (!t.turnId) t.turnId = `${Date.now()}-${++turnSeqCounter}`;
-  const seq = ++t.seq;
-  t.updates.push({ seq, update });
-  if (t.updates.length > MAX_TURN_UPDATES) {
-    t.updates.splice(0, t.updates.length - MAX_TURN_UPDATES);
-    t.minSeq = t.updates[0]?.seq || 1;
-  }
-  if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.text) {
-    t.lastStreamedTail = (t.lastStreamedTail + update.content.text).slice(-600);
-    t.lastReplyPreview = cleanPreview(t.lastStreamedTail, 140);
-  }
-  return { seq, turnId: t.turnId };
-}
-
-// ---- 通用辅助函数 ----
-function sendJson(res, status, data) {
-  res.writeHead(status, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
+function sendText(res, code, text, extraHeaders) {
+  const body = Buffer.from(text, 'utf8');
+  res.writeHead(code, {
+    'content-type': 'text/plain; charset=utf-8',
+    'content-length': body.length,
+    ...extraHeaders,
   });
-  res.end(JSON.stringify(data));
+  res.end(body);
 }
 
-function readJsonSafe(filePath, fallback = null) {
-  try {
-    if (!fs.existsSync(filePath)) return fallback;
-    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
-  } catch {
-    return fallback;
+/* ---------------- 本地配置：自动压缩阈值 ---------------- */
+
+const OPENCODE_CONFIG = path.resolve(
+  process.env.OCM_OPENCODE_CONFIG || '/data/data/com.termux/files/home/.config/opencode/opencode.json',
+);
+const COMPACT_DEFAULT_PCT = 45;
+const COMPACT_MIN_PCT = 15;
+const COMPACT_MAX_PCT = 95;
+const COMPACT_BODY_LIMIT = 8 * 1024;
+
+function clampThresholdPct(value) {
+  const n = Math.round(Number(value));
+  if (!Number.isFinite(n)) return COMPACT_DEFAULT_PCT;
+  return Math.min(COMPACT_MAX_PCT, Math.max(COMPACT_MIN_PCT, n));
+}
+
+// buffer 是「保留给压缩的上下文占比」，所以触发阈值 = 100 - buffer 百分比。
+function thresholdFromBuffer(buffer) {
+  if (typeof buffer === 'string') {
+    const match = buffer.trim().match(/^(\d+(?:\.\d+)?)%$/);
+    if (match) return clampThresholdPct(100 - Number(match[1]));
   }
+  return COMPACT_DEFAULT_PCT;
 }
 
-function isAllowedDir(dirPath) {
-  if (!dirPath) return false;
-  const resolved = path.resolve(dirPath);
-  const allowedRoots = [HOME, '/storage/emulated/0'];
-  return allowedRoots.some((root) => resolved === root || resolved.startsWith(root + path.sep));
+function readOpenCodeConfig() {
+  const raw = fs.readFileSync(OPENCODE_CONFIG, 'utf8');
+  const doc = JSON.parse(raw);
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) throw new Error('配置根节点不是对象');
+  return doc;
 }
 
-function readJsonBody(req, maxBytes = 65536) {
+function compactConfigResponse(doc) {
+  const compaction = doc.compaction && typeof doc.compaction === 'object' ? doc.compaction : {};
+  const rawBuffer = compaction.buffer ?? null;
+  const keepTokens = Number.isFinite(compaction.keep?.tokens) ? compaction.keep.tokens : 0;
+  return {
+    enabled: compaction.auto !== false,
+    thresholdPct: thresholdFromBuffer(rawBuffer),
+    rawBuffer,
+    keepTokens,
+  };
+}
+
+function sendJson(res, code, payload) {
+  const body = Buffer.from(JSON.stringify(payload), 'utf8');
+  res.writeHead(code, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': body.length,
+    'cache-control': 'no-store',
+  });
+  res.end(body);
+}
+
+function readJsonBody(req, limit) {
   return new Promise((resolve, reject) => {
+    const declared = Number.parseInt(req.headers['content-length'] || '', 10);
+    if (Number.isFinite(declared) && declared > limit) {
+      const err = new Error('请求体超过 8KB');
+      err.statusCode = 413;
+      reject(err);
+      req.resume();
+      return;
+    }
     const chunks = [];
-    let total = 0;
+    let size = 0;
+    let settled = false;
+    const fail = (message, statusCode) => {
+      if (settled) return;
+      settled = true;
+      const err = new Error(message);
+      err.statusCode = statusCode;
+      reject(err);
+    };
     req.on('data', (chunk) => {
-      total += chunk.length;
-      if (total > maxBytes) {
-        reject(new Error('请求体过大'));
-        req.destroy();
+      if (settled) return;
+      size += chunk.length;
+      if (size > limit) {
+        fail('请求体超过 8KB', 413);
         return;
       }
       chunks.push(chunk);
     });
     req.on('end', () => {
-      const text = Buffer.concat(chunks).toString('utf8').trim();
-      if (!text) return resolve({});
-      try { resolve(JSON.parse(text)); }
-      catch { reject(new Error('JSON 格式错误')); }
+      if (settled) return;
+      settled = true;
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      } catch {
+        const err = new Error('请求体不是合法 JSON');
+        err.statusCode = 400;
+        reject(err);
+      }
     });
-    req.on('error', reject);
+    req.on('error', (err) => fail(err.message || '读取请求体失败', 400));
   });
 }
 
-// 安全校验：防止外部网页通过 DNS rebinding 或跨站请求探测本机文件与接口
-function isTrustedRequest(req, isApi, isPost) {
-  const host = String(req.headers.host || '').toLowerCase();
-  const validHosts = new Set([
-    `127.0.0.1:${WEB_PORT}`,
-    `localhost:${WEB_PORT}`,
-    `[::1]:${WEB_PORT}`,
-  ]);
-  if (host && !validHosts.has(host)) return false;
-
-  if (isApi) {
-    const sfs = String(req.headers['sec-fetch-site'] || '').toLowerCase();
-    if (sfs && sfs !== 'same-origin' && sfs !== 'same-site' && sfs !== 'none') {
-      return false;
-    }
-    const origin = String(req.headers.origin || '').toLowerCase();
-    if (origin) {
-      const validOrigins = new Set([
-        `http://127.0.0.1:${WEB_PORT}`,
-        `http://localhost:${WEB_PORT}`,
-        `http://[::1]:${WEB_PORT}`,
-      ]);
-      if (!validOrigins.has(origin)) return false;
-    }
-    if (isPost) {
-      const ct = String(req.headers['content-type'] || '').toLowerCase();
-      if (ct && !ct.includes('application/json')) return false;
-    }
-  }
-  return true;
-}
-
-function resolveSafeWorkspacePath(targetRaw, { allowDir = false } = {}) {
-  if (!targetRaw || typeof targetRaw !== 'string') {
-    return { ok: false, status: 400, error: '缺少路径参数' };
-  }
-  const resolved = path.resolve(targetRaw.trim().replace(/^~(?=\/|$)/, HOME));
-  const baseName = path.basename(resolved).toLowerCase();
-  const blockedExact = [
-    '.env',
-    '.credentials.yaml',
-    'antigravity-oauth-token',
-    'service.json',
-    'auth.json',
-    'opencode.db',
-    'opencode.db-wal',
-    'opencode.db-shm',
-    'id_rsa',
-    'id_ed25519',
-  ];
-  const isBlocked =
-    !isAllowedDir(resolved) ||
-    blockedExact.some((b) => baseName === b || (b === '.env' && baseName.startsWith('.env.') && baseName !== '.env.example')) ||
-    baseName.includes('api_key') ||
-    baseName.includes('secret') ||
-    resolved.includes(path.sep + '.ssh' + path.sep) ||
-    resolved.includes(path.sep + '.secrets' + path.sep);
-  if (isBlocked) {
-    return { ok: false, status: 403, error: '出于隐私安全限制，该路径不可读取' };
-  }
-  if (!fs.existsSync(resolved)) {
-    return { ok: false, status: 404, error: '文件或目录不存在' };
-  }
-  const stat = fs.statSync(resolved);
-  const isDir = stat.isDirectory();
-  if (isDir && !allowDir) {
-    return { ok: false, status: 403, error: '目标为目录，不可按文件读取' };
-  }
-  return { ok: true, resolved, isDir, stat };
-}
-
-function streamRawFile(res, filePath, stat, download = false) {
-  const ext = path.extname(filePath).toLowerCase();
-  const mime = MIME[ext] || 'application/octet-stream';
-  const headers = {
-    'Content-Type': mime,
-    'Content-Length': stat.size,
-    'Cache-Control': 'no-cache',
-  };
-  if (download) {
-    const fname = path.basename(filePath);
-    headers['Content-Disposition'] = `attachment; filename*=UTF-8''${encodeURIComponent(fname)}`;
-  }
-  res.writeHead(200, headers);
-  fs.createReadStream(filePath).pipe(res);
-}
-
-// ---- OpenCode SQLite 只读访问 ----
-function openOcDb() {
-  if (!fs.existsSync(OPENCODE_DB_PATH)) return null;
+// 原子写：同目录临时文件 + rename，避免半截文件被 4096 热加载读到。
+function writeOpenCodeConfig(doc) {
+  const text = JSON.stringify(doc, null, 2) + '\n';
+  const tmp = `${OPENCODE_CONFIG}.ocm-${process.pid}-${Date.now()}.tmp`;
+  let mode;
   try {
-    const db = new DatabaseSync(OPENCODE_DB_PATH, { readOnly: true, timeout: 3000 });
-    try { db.exec('PRAGMA busy_timeout = 3000'); } catch {}
-    return db;
-  } catch (e) {
-    log('打开 opencode.db 失败:', e.message);
+    mode = fs.statSync(OPENCODE_CONFIG).mode;
+  } catch {}
+  try {
+    fs.writeFileSync(tmp, text, mode ? { encoding: 'utf8', mode } : 'utf8');
+    fs.renameSync(tmp, OPENCODE_CONFIG);
+  } catch (err) {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {}
+    throw err;
+  }
+}
+
+async function reloadUpstreamLocation() {
+  if (process.env.OCM_SKIP_UPSTREAM_RELOAD === '1') return false;
+  const upstream = resolveUpstream();
+  const headers = {};
+  const auth = buildBasicAuthHeader();
+  if (auth) headers.authorization = auth;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3000);
+    const resp = await fetch(`${upstream.href.replace(/\/+$/, '')}/api/location/reload`, {
+      method: 'POST',
+      headers,
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+
+function handleCompactConfig(req, res) {
+  if (req.method === 'GET' || req.method === 'HEAD') {
+    try {
+      const doc = readOpenCodeConfig();
+      const payload = { ok: true, ...compactConfigResponse(doc) };
+      if (req.method === 'HEAD') {
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+        res.end();
+        return;
+      }
+      sendJson(res, 200, payload);
+    } catch (err) {
+      sendJson(res, 500, { ok: false, error: err instanceof Error ? err.message : '读取配置失败' });
+    }
+    return;
+  }
+
+  if (req.method !== 'POST') {
+    res.writeHead(405, { allow: 'GET, HEAD, POST', 'content-type': 'text/plain; charset=utf-8' });
+    res.end('Method Not Allowed\n');
+    return;
+  }
+
+  readJsonBody(req, COMPACT_BODY_LIMIT)
+    .then(async (input) => {
+      if (!input || typeof input !== 'object' || Array.isArray(input)) {
+        sendJson(res, 400, { ok: false, error: '请求体必须是 JSON 对象' });
+        return;
+      }
+      const doc = readOpenCodeConfig();
+      const compaction = doc.compaction && typeof doc.compaction === 'object' ? doc.compaction : {};
+      const pct =
+        input.thresholdPct === undefined ? compactConfigResponse(doc).thresholdPct : clampThresholdPct(input.thresholdPct);
+      if (input.enabled !== undefined) compaction.auto = Boolean(input.enabled);
+      compaction.buffer = `${100 - pct}%`;
+      doc.compaction = compaction;
+      writeOpenCodeConfig(doc);
+      const reloaded = await reloadUpstreamLocation();
+      const saved = compactConfigResponse(doc);
+      sendJson(res, 200, { ok: true, enabled: saved.enabled, thresholdPct: saved.thresholdPct, rawBuffer: saved.rawBuffer, reloaded });
+    })
+    .catch((err) => {
+      const status = Number.isInteger(err?.statusCode) ? err.statusCode : 500;
+      sendJson(res, status, { ok: false, error: err instanceof Error ? err.message : '写入配置失败' });
+    });
+}
+
+function notBuiltPage() {
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OpenCode Mobile Web 尚未构建</title>
+<style>body{font-family:system-ui,sans-serif;margin:0;display:flex;min-height:100vh;align-items:center;justify-content:center;background:#0f1115;color:#e6e6e6}main{max-width:32rem;padding:2rem;line-height:1.7}code{background:#1c2029;padding:.15rem .4rem;border-radius:4px}</style>
+</head><body><main>
+<h1>前端尚未构建</h1>
+<p>静态目录 <code>${DIST_DIR}</code> 中找不到 <code>index.html</code>。</p>
+<p>服务本身已就绪。请先在前端仓库执行构建，把产物放到该目录后刷新本页。</p>
+<p>健康检查：<code>/healthz</code></p>
+</main></body></html>`;
+}
+
+function safeResolve(pathname) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return null;
+  }
+  if (decoded.includes('\0')) return null;
+  const rel = decoded.replace(/^\/+/, '');
+  const target = path.resolve(DIST_DIR, rel);
+  if (target !== DIST_DIR && !target.startsWith(DIST_DIR + path.sep)) return null;
+  return target;
+}
+
+function statFile(p) {
+  try {
+    const st = fs.statSync(p);
+    return st.isFile() ? st : null;
+  } catch {
     return null;
   }
 }
 
-function getSessionTitleQuick(sid) {
-  if (!sid) return 'OpenCode 会话';
-  const db = openOcDb();
-  if (!db) return `会话 ${sid.slice(0, 10)}`;
-  try {
-    const row = db.prepare('SELECT title FROM session_v2 WHERE id = ?').get(sid);
-    return cleanSessionTitle(row?.title) || `会话 ${sid.slice(0, 10)}`;
-  } catch {
-    return `会话 ${sid.slice(0, 10)}`;
-  } finally {
-    try { db.close(); } catch {}
-  }
+function cacheControlFor(relPath) {
+  const base = path.basename(relPath);
+  if (relPath.split(path.sep).includes('_assets')) return 'public, max-age=31536000, immutable';
+  if (NO_CACHE_FILES.has(base)) return 'no-cache';
+  return 'public, max-age=3600';
 }
 
-function cleanSessionTitle(title, preview = '') {
-  const rawTitle = String(title || '').trim();
-  const rawPreview = String(preview || '').trim();
-  const key = rawTitle.replace(/^[\s#*`>\-]+/, '').toLowerCase();
-  if (/^new\s+(session|conversation)\b/.test(key)) {
-    if (rawPreview) {
-      const p = cleanPreview(rawPreview, 28);
-      if (p) return p;
-    }
-    return '新对话';
-  }
-  if (/^untitled\b/.test(key)) return '未命名对话';
-  const clean = (s) =>
-    String(s || '')
-      .replace(/<[^>]*>/g, '')
-      .replace(/\[引用[^\]]*\]/g, '')
-      .replace(/[`*#>]/g, '')
-      .replace(/\s+/g, ' ')
-      .trim();
-  return clean(rawTitle) || clean(rawPreview).slice(0, 28) || '未命名对话';
-}
+function serveFile(req, res, filePath, relPath) {
+  const st = statFile(filePath);
+  if (!st) return false;
+  const ext = path.extname(filePath).toLowerCase();
+  const type = MIME[ext] || 'application/octet-stream';
+  const headers = {
+    'content-type': type,
+    'cache-control': cacheControlFor(relPath),
+    'last-modified': st.mtime.toUTCString(),
+    'x-content-type-options': 'nosniff',
+  };
+  const isHead = req.method === 'HEAD';
 
-function getAllSessionsFromDb() {
-  const extraWs = (process.env.OPENCODE_WORKSPACES || '')
-    .split(':')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const presets = [
-    DEFAULT_WORKSPACE,
-    HOME,
-    ...extraWs,
-  ];
-  const wsSet = new Set(presets.filter((p) => fs.existsSync(p)));
-  const projects = [];
-
-  const db = openOcDb();
-  if (!db) {
-    return {
-      ok: true,
-      sessions: [],
-      busySessionIds: [],
-      workspaces: Array.from(wsSet),
-      projects,
-      defaultWorkspace: DEFAULT_WORKSPACE,
-    };
-  }
-
-  try {
-    // 1. 读取项目目录
+  // index.html 动态注入休眠自唤醒脚本（跳过预压缩文件以保证注入生效）
+  if (relPath === 'index.html') {
+    let html;
     try {
-      const pRows = db.prepare('SELECT id, worktree, name, vcs, time_updated FROM project ORDER BY time_updated DESC LIMIT 30').all();
-      for (const p of pRows) {
-        if (p.worktree && fs.existsSync(p.worktree)) {
-          wsSet.add(p.worktree);
-          projects.push({
-            id: p.id,
-            path: p.worktree,
-            name: p.name || path.basename(p.worktree) || p.worktree,
-            vcs: p.vcs || '',
-          });
-        }
+      html = fs.readFileSync(filePath, 'utf8');
+    } catch {
+      return false;
+    }
+    if (!html.includes('/_ocm/wake-client.js')) {
+      const tag = '<script src="/_ocm/wake-client.js" defer></script>';
+      html = html.includes('</body>') ? html.replace('</body>', `${tag}</body>`) : html + tag;
+    }
+    const raw = Buffer.from(html, 'utf8');
+    const acceptEnc = String(req.headers['accept-encoding'] || '');
+    if (/\bgzip\b/.test(acceptEnc)) {
+      const gz = zlib.gzipSync(raw, { level: 6 });
+      headers['content-encoding'] = 'gzip';
+      headers['content-length'] = gz.length;
+      headers.vary = 'Accept-Encoding';
+      res.writeHead(200, headers);
+      if (isHead) return res.end(), true;
+      res.end(gz);
+      return true;
+    }
+    headers['content-length'] = raw.length;
+    res.writeHead(200, headers);
+    if (isHead) return res.end(), true;
+    res.end(raw);
+    return true;
+  }
+
+  // 预压缩明文透传（.br 优先于 .gz）
+  const acceptEnc = String(req.headers['accept-encoding'] || '');
+  if (COMPRESSIBLE.has(ext)) {
+    if (/\bbr\b/.test(acceptEnc)) {
+      const brPath = filePath + '.br';
+      const brSt = statFile(brPath);
+      if (brSt) {
+        headers['content-encoding'] = 'br';
+        headers['content-length'] = brSt.size;
+        headers.vary = 'Accept-Encoding';
+        res.writeHead(200, headers);
+        if (isHead) return res.end(), true;
+        fs.createReadStream(brPath).pipe(res);
+        return true;
       }
-    } catch {}
-
-    // 2. 读取最近会话（排除子代理嵌套子会话 parent_id 不为空？保留顶层会话，更像桌面端！）
-    const rows = db.prepare(
-      `SELECT s.id, s.project_id, s.parent_id, s.directory, s.title, s.time_created, s.time_updated,
-              (SELECT COUNT(*) FROM session_message m WHERE m.session_id = s.id AND m.type IN ('user', 'assistant')) AS step_count
-       FROM session_v2 s
-       WHERE s.parent_id IS NULL OR s.parent_id = ''
-       ORDER BY s.time_updated DESC
-       LIMIT 160`
-    ).all();
-
-    // 批量查最近一条 user 预览（最多前 60 条，避免大库慢）
-    const previewStmt = db.prepare(
-      `SELECT data FROM session_message WHERE session_id = ? AND type = 'user' ORDER BY seq ASC LIMIT 1`
-    );
-
-    const sessions = [];
-    for (let i = 0; i < rows.length; i++) {
-      const r = rows[i];
-      const cwd = r.directory && fs.existsSync(r.directory) ? r.directory : DEFAULT_WORKSPACE;
-      if (r.directory && fs.existsSync(r.directory)) wsSet.add(r.directory);
-
-      let preview = '';
-      if (i < 60 && Number(r.step_count || 0) > 0) {
+    }
+    if (/\bgzip\b/.test(acceptEnc)) {
+      const gzPath = filePath + '.gz';
+      const gzSt = statFile(gzPath);
+      if (gzSt) {
+        headers['content-encoding'] = 'gzip';
+        headers['content-length'] = gzSt.size;
+        headers.vary = 'Accept-Encoding';
+        res.writeHead(200, headers);
+        if (isHead) return res.end(), true;
+        fs.createReadStream(gzPath).pipe(res);
+        return true;
+      }
+      // 轻量 gzip（>1KB 才值得）
+      if (st.size > 1024) {
+        let buf;
         try {
-          const uRow = previewStmt.get(r.id);
-          if (uRow?.data) {
-            const parsed = JSON.parse(uRow.data);
-            preview = cleanPreview(parsed?.text || '', 90);
-          }
-        } catch {}
-      }
-
-      const turnState = sessionTurns.get(r.id);
-      const isBusy = Boolean(turnState?.busy);
-      const updatedIso = r.time_updated ? new Date(Number(r.time_updated)).toISOString() : '';
-
-      sessions.push({
-        sessionId: r.id,
-        title: r.title || preview || '新对话',
-        preview,
-        displayTitle: cleanSessionTitle(r.title, preview),
-        stepCount: Number(r.step_count || 0),
-        updatedAt: updatedIso,
-        projectId: r.project_id || '',
-        cwd,
-        cwds: [cwd],
-        artifactCount: 0,
-        busy: isBusy,
-        bgTaskCount: 0,
-      });
-    }
-
-    const busySessionSet = new Set();
-    for (const [sid, t] of sessionTurns.entries()) {
-      if (t?.busy) busySessionSet.add(sid);
-    }
-
-    return {
-      ok: true,
-      sessions,
-      busySessionIds: Array.from(busySessionSet),
-      workspaces: Array.from(wsSet),
-      projects,
-      defaultWorkspace: DEFAULT_WORKSPACE,
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      error: err.message,
-      sessions: [],
-      busySessionIds: [],
-      workspaces: Array.from(wsSet),
-      projects,
-      defaultWorkspace: DEFAULT_WORKSPACE,
-    };
-  } finally {
-    try { db.close(); } catch {}
-  }
-}
-
-function emptyTelemetry() {
-  return {
-    turns: 0,
-    plannerSteps: 0,
-    toolSteps: 0,
-    llmMs: 0,
-    toolMs: 0,
-    ttftAvgMs: null,
-    decodeMs: 0,
-    decodeTokens: 0,
-    tps: null,
-  };
-}
-
-function readSessionUsage(sid) {
-  if (!sid || !/^[a-zA-Z0-9_-]+$/.test(sid)) {
-    return { ok: false, error: '非法 sessionId' };
-  }
-  const empty = {
-    ok: true,
-    sessionId: sid,
-    steps: 0,
-    contextLength: 0,
-    promptLength: 0,
-    compacted: false,
-    last: null,
-    totals: {
-      inputTokens: 0,
-      cacheReadTokens: 0,
-      cacheWriteTokens: 0,
-      outputTokens: 0,
-      thinkingTokens: 0,
-      responseTokens: 0,
-      costUsd: 0,
-      hitRate: null,
-      zeroCacheAlerts: 0,
-      zeroCacheWastedTokens: 0,
-    },
-    telemetry: emptyTelemetry(),
-  };
-  const db = openOcDb();
-  if (!db) return empty;
-  try {
-    const rows = db.prepare(
-      `SELECT type, seq, data FROM session_message
-       WHERE session_id = ? AND type IN ('user', 'assistant', 'compaction')
-       ORDER BY seq ASC`
-    ).all(sid);
-    if (!rows.length) return empty;
-
-    let totalIn = 0;
-    let totalCacheRead = 0;
-    let totalCacheWrite = 0;
-    let totalOut = 0;
-    let totalThink = 0;
-    let totalCost = 0;
-    let turns = 0;
-    let assistantSteps = 0;
-    let toolSteps = 0;
-    let llmMs = 0;
-    let ttftSum = 0;
-    let ttftCount = 0;
-    let decodeMs = 0;
-    let decodeTokens = 0;
-    let last = null;
-    let compacted = false;
-
-    for (const row of rows) {
-      let d;
-      try { d = JSON.parse(row.data); } catch { continue; }
-      if (row.type === 'user') {
-        turns += 1;
-        continue;
-      }
-      if (row.type === 'compaction') {
-        compacted = true;
-        continue;
-      }
-      if (row.type !== 'assistant') continue;
-
-      assistantSteps += 1;
-      const tok = d.tokens || {};
-      const inputTokens = Number(tok.input || 0);
-      const outputTokens = Number(tok.output || 0);
-      const thinkingTokens = Number(tok.reasoning || 0);
-      const cacheReadTokens = Number(tok.cache?.read || 0);
-      const cacheWriteTokens = Number(tok.cache?.write || 0);
-      const cost = Number(d.cost || 0);
-
-      if (Array.isArray(d.content)) {
-        for (const item of d.content) {
-          if (item?.type === 'tool-call' || item?.type === 'tool') toolSteps += 1;
+          buf = fs.readFileSync(filePath);
+        } catch {
+          return false;
         }
-      }
-
-      const tCreated = Number(d.time?.created || 0);
-      const tStreamed = Number(d.time?.streamed || 0);
-      const tCompleted = Number(d.time?.completed || 0);
-      if (tCreated > 0 && tCompleted > tCreated) {
-        const dur = tCompleted - tCreated;
-        if (dur < 600000) llmMs += dur;
-      }
-      if (tCreated > 0 && tStreamed > tCreated) {
-        const ttft = tStreamed - tCreated;
-        if (ttft < 120000) {
-          ttftSum += ttft;
-          ttftCount += 1;
-        }
-      }
-      if (tStreamed > 0 && tCompleted > tStreamed && outputTokens > 0) {
-        const dms = tCompleted - tStreamed;
-        if (dms > 20 && dms < 600000) {
-          decodeMs += dms;
-          decodeTokens += outputTokens + thinkingTokens;
-        }
-      }
-
-      totalIn += inputTokens;
-      totalCacheRead += cacheReadTokens;
-      totalCacheWrite += cacheWriteTokens;
-      totalOut += outputTokens;
-      totalThink += thinkingTokens;
-      totalCost += cost;
-
-      const modelId = d.model?.providerID && d.model?.id
-        ? `${d.model.providerID}/${d.model.id}`
-        : (d.model?.id || '');
-      const denom = inputTokens + cacheReadTokens;
-      if (denom + outputTokens > 0) {
-        compacted = false; // 压缩后已有新对话
-        last = {
-          idx: Number(row.seq || assistantSteps),
-          model: modelId,
-          agent: d.agent || '',
-          variant: d.model?.variant || '',
-          inputTokens,
-          cacheReadTokens,
-          cacheWriteTokens,
-          outputTokens,
-          thinkingTokens,
-          responseTokens: outputTokens,
-          costUsd: cost,
-          hitRate: denom > 0 ? cacheReadTokens / denom : null,
-          zeroCacheAlert: false,
-        };
-      }
-    }
-
-    const totalDenom = totalIn + totalCacheRead;
-    const promptLength = last ? last.inputTokens + last.cacheReadTokens : 0;
-    const contextLength = last ? promptLength + last.outputTokens : 0;
-    const contextLimit = sessionContextLimits.get(sid) || 0;
-
-    return {
-      ok: true,
-      sessionId: sid,
-      steps: assistantSteps,
-      contextLength,
-      contextLimit,
-      promptLength,
-      compacted,
-      last,
-      totals: {
-        inputTokens: totalIn,
-        cacheReadTokens: totalCacheRead,
-        cacheWriteTokens: totalCacheWrite,
-        outputTokens: totalOut,
-        thinkingTokens: totalThink,
-        responseTokens: totalOut,
-        costUsd: Number(totalCost.toFixed(6)),
-        hitRate: totalDenom > 0 ? totalCacheRead / totalDenom : null,
-        zeroCacheAlerts: 0,
-        zeroCacheWastedTokens: 0,
-      },
-      telemetry: {
-        turns: turns || (assistantSteps > 0 ? 1 : 0),
-        plannerSteps: assistantSteps,
-        toolSteps,
-        llmMs,
-        toolMs: 0,
-        ttftAvgMs: ttftCount > 0 ? Math.round(ttftSum / ttftCount) : null,
-        decodeMs,
-        decodeTokens,
-        tps: decodeMs > 100 && decodeTokens > 0 ? Number((decodeTokens / (decodeMs / 1000)).toFixed(1)) : null,
-      },
-    };
-  } catch (e) {
-    return { ...empty, ok: false, error: e.message };
-  } finally {
-    try { db.close(); } catch {}
-  }
-}
-
-function checkLocalService4096() {
-  return new Promise((resolve) => {
-    const req = http.get('http://127.0.0.1:4096/', { timeout: 600 }, (res) => {
-      res.resume();
-      resolve(res.statusCode >= 200 && res.statusCode < 500);
-    });
-    req.on('error', () => resolve(false));
-    req.on('timeout', () => { req.destroy(); resolve(false); });
-  });
-}
-
-let providersCache = { ts: 0, data: null };
-async function getProvidersSnapshot(force = false) {
-  const now = Date.now();
-  if (!force && providersCache.data && now - providersCache.ts < 12000) {
-    return { ...providersCache.data, cached: true };
-  }
-
-  const cfg = readJsonSafe(OPENCODE_CFG_FILE, {}) || {};
-  const service4096Up = await checkLocalService4096();
-  const db = openOcDb();
-
-  let totalSessions = 0;
-  let totalProjects = 0;
-  let todaySessions = 0;
-  let totalInput = 0;
-  let totalCacheRead = 0;
-  let totalOutput = 0;
-  let totalReasoning = 0;
-  let totalCostUsd = 0;
-  const providerStats = new Map();
-  let accountEmail = '';
-
-  if (db) {
-    try {
-      const sc = db.prepare("SELECT COUNT(*) AS c FROM session_v2 WHERE parent_id IS NULL OR parent_id = ''").get();
-      totalSessions = Number(sc?.c || 0);
-      const pc = db.prepare('SELECT COUNT(*) AS c FROM project').get();
-      totalProjects = Number(pc?.c || 0);
-
-      const startOfDay = new Date();
-      startOfDay.setHours(0, 0, 0, 0);
-      const td = db.prepare("SELECT COUNT(*) AS c FROM session_v2 WHERE (parent_id IS NULL OR parent_id = '') AND time_updated >= ?").get(startOfDay.getTime());
-      todaySessions = Number(td?.c || 0);
-
-      try {
-        const acc = db.prepare('SELECT email FROM account ORDER BY time_updated DESC LIMIT 1').get();
-        if (acc?.email) accountEmail = String(acc.email);
-      } catch {}
-
-      // 汇总最近 500 条 assistant 消息统计用量（快速不阻塞）
-      const mRows = db.prepare(
-        `SELECT data FROM session_message WHERE type = 'assistant' ORDER BY time_updated DESC LIMIT 500`
-      ).all();
-      for (const r of mRows) {
-        let d;
-        try { d = JSON.parse(r.data); } catch { continue; }
-        const tok = d.tokens || {};
-        const inp = Number(tok.input || 0);
-        const cr = Number(tok.cache?.read || 0);
-        const out = Number(tok.output || 0);
-        const reas = Number(tok.reasoning || 0);
-        const cost = Number(d.cost || 0);
-        totalInput += inp;
-        totalCacheRead += cr;
-        totalOutput += out;
-        totalReasoning += reas;
-        totalCostUsd += cost;
-
-        const pid = d.model?.providerID || 'unknown';
-        const mid = d.model?.id || '';
-        const st = providerStats.get(pid) || { id: pid, calls: 0, input: 0, cacheRead: 0, output: 0, costUsd: 0, models: new Set() };
-        st.calls += 1;
-        st.input += inp;
-        st.cacheRead += cr;
-        st.output += out;
-        st.costUsd += cost;
-        if (mid) st.models.add(mid);
-        providerStats.set(pid, st);
-      }
-    } catch (e) {
-      log('聚合 OpenCode 用量失败:', e.message);
-    } finally {
-      try { db.close(); } catch {}
-    }
-  }
-
-  const providers = Array.from(providerStats.values())
-    .sort((a, b) => b.calls - a.calls)
-    .map((p) => ({
-      id: p.id,
-      calls: p.calls,
-      input: p.input,
-      cacheRead: p.cacheRead,
-      output: p.output,
-      costUsd: Number(p.costUsd.toFixed(6)),
-      models: Array.from(p.models),
-    }));
-
-  const mcpCount = Object.keys(cfg?.mcp?.servers || {}).length;
-  const permCount = Array.isArray(cfg?.permissions) ? cfg.permissions.length : 0;
-  const denom = totalInput + totalCacheRead;
-
-  const result = {
-    ok: true,
-    cached: false,
-    fetchedAt: new Date().toISOString(),
-    engine: {
-      name: 'OpenCode',
-      version: cachedVersion || 'v2',
-      acpAlive: Boolean(ocProc),
-      service4096Up,
-      defaultModel: cfg.model || '',
-      defaultAgent: cfg.default_agent || 'build',
-      autoCompact: Boolean(cfg.compaction?.auto),
-      snapshots: Boolean(cfg.snapshots),
-      mcpCount,
-      permCount,
-    },
-    account: {
-      email: accountEmail || '本地 OpenCode 实例',
-      loggedIn: Boolean(accountEmail),
-      authMethod: 'local',
-    },
-    tier: {
-      id: 'opencode-v2',
-      name: cachedVersion || 'OpenCode v2',
-      isPaid: false,
-    },
-    stats: {
-      totalSessions,
-      todaySessions,
-      totalProjects,
-      recentCalls: providers.reduce((s, p) => s + p.calls, 0),
-      inputTokens: totalInput,
-      cacheReadTokens: totalCacheRead,
-      outputTokens: totalOutput,
-      reasoningTokens: totalReasoning,
-      hitRate: denom > 0 ? totalCacheRead / denom : null,
-      costUsd: Number(totalCostUsd.toFixed(6)),
-    },
-    providers,
-  };
-
-  providersCache = { ts: now, data: result };
-  return result;
-}
-
-// ---- Workspace Env / Skills / MCP / Rules / Permissions / Git ----
-function parseSkillFrontmatter(filePath) {
-  try {
-    const raw = fs.readFileSync(filePath, 'utf8').slice(0, 2048);
-    const m = /^---\r?\n([\s\S]*?)\r?\n---/.exec(raw);
-    if (!m) return {};
-    const body = m[1];
-    const nameMatch = /^name:\s*(.+)$/m.exec(body);
-    const descMatch = /^description:\s*(.+)$/m.exec(body);
-    const clean = (v) => (v ? v.trim().replace(/^["']|["']$/g, '') : '');
-    return { name: clean(nameMatch?.[1]), description: clean(descMatch?.[1]) };
-  } catch {
-    return {};
-  }
-}
-
-function scanSkillsDir(dir, scope) {
-  const out = [];
-  try {
-    if (!fs.existsSync(dir)) return out;
-    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (ent.name.startsWith('.')) continue;
-      const skillFile = path.join(dir, ent.name, 'SKILL.md');
-      if (fs.existsSync(skillFile)) {
-        const meta = parseSkillFrontmatter(skillFile);
-        out.push({
-          name: meta.name || ent.name,
-          description: meta.description || '',
-          scope,
-          path: skillFile,
-        });
-      }
-    }
-  } catch {}
-  return out;
-}
-
-function getGitInfo(cwd) {
-  return new Promise((resolve) => {
-    if (!cwd || !isAllowedDir(cwd) || !fs.existsSync(path.join(cwd, '.git'))) {
-      return resolve({ isGit: false, branch: '', files: [] });
-    }
-    execFile('git', ['-C', cwd, 'rev-parse', '--abbrev-ref', 'HEAD'], { timeout: 1200 }, (bErr, bOut) => {
-      const branch = bErr ? '' : String(bOut || '').trim();
-      execFile('git', ['-C', cwd, 'status', '--porcelain', '-uall'], { timeout: 1500 }, (err, stdout) => {
-        if (err) return resolve({ isGit: true, branch, files: [] });
-        const files = String(stdout || '')
-          .split('\n')
-          .map((l) => l.trimEnd())
-          .filter(Boolean)
-          .slice(0, 60)
-          .map((l) => ({ status: l.slice(0, 2).trim() || 'M', path: l.slice(3).trim() }));
-        resolve({ isGit: true, branch, files });
-      });
-    });
-  });
-}
-
-async function getWorkspaceEnv(cwd) {
-  const safeCwd = isAllowedDir(cwd) && fs.existsSync(cwd) ? path.resolve(cwd) : DEFAULT_WORKSPACE;
-  const cfg = readJsonSafe(OPENCODE_CFG_FILE, {}) || {};
-
-  // Skills：配置目录 + OpenCode 全局 + 项目级
-  const skillDirs = [
-    { dir: path.join(safeCwd, '.opencode/skills'), scope: 'workspace' },
-    { dir: path.join(safeCwd, '.agents/skills'), scope: 'workspace' },
-    { dir: path.join(OPENCODE_CFG_DIR, 'skills'), scope: 'opencode' },
-    { dir: path.join(HOME, '.agents/skills'), scope: 'user' },
-  ];
-  if (Array.isArray(cfg.skills)) {
-    for (const s of cfg.skills) {
-      if (typeof s === 'string' && s.trim()) {
-        const resolved = path.resolve(s.trim().replace(/^~(?=\/|$)/, HOME));
-        if (!skillDirs.some((x) => x.dir === resolved)) {
-          skillDirs.push({ dir: resolved, scope: 'config' });
-        }
+        const gz = zlib.gzipSync(buf, { level: 6 });
+        headers['content-encoding'] = 'gzip';
+        headers['content-length'] = gz.length;
+        headers.vary = 'Accept-Encoding';
+        res.writeHead(200, headers);
+        if (isHead) return res.end(), true;
+        res.end(gz);
+        return true;
       }
     }
   }
-  const seenSkills = new Set();
-  const skills = [];
-  for (const { dir, scope } of skillDirs) {
-    for (const sk of scanSkillsDir(dir, scope)) {
-      if (seenSkills.has(sk.name)) continue;
-      seenSkills.add(sk.name);
-      skills.push(sk);
-    }
-  }
 
-  // MCP Servers（来自 opencode.json，仅输出名称、类型、命令/URL、禁用状态，绝不输出 env/headers 密钥）
-  const rawMcp = cfg?.mcp?.servers || cfg?.mcp || {};
-  const mcpServers = [];
-  for (const [name, item] of Object.entries(rawMcp)) {
-    if (!item || typeof item !== 'object' || name === 'servers') continue;
-    const cmdStr = Array.isArray(item.command)
-      ? item.command.join(' ')
-      : (typeof item.command === 'string' ? item.command : (item.url || ''));
-    mcpServers.push({
-      name,
-      type: item.type || (item.url ? 'remote' : 'local'),
-      command: cmdStr,
-      disabled: item.enabled === false || Boolean(item.disabled),
-    });
-  }
-
-  // Instructions / Rules 文件
-  const ruleCandidates = [
-    { scope: 'global', label: '~/.config/opencode/AGENTS.md', path: path.join(OPENCODE_CFG_DIR, 'AGENTS.md') },
-    { scope: 'workspace', label: 'AGENTS.md', path: path.join(safeCwd, 'AGENTS.md') },
-    { scope: 'workspace', label: 'CLAUDE.md', path: path.join(safeCwd, 'CLAUDE.md') },
-  ];
-  if (Array.isArray(cfg.instructions)) {
-    for (const inst of cfg.instructions) {
-      if (typeof inst !== 'string' || !inst.trim()) continue;
-      const p = path.resolve(inst.trim().replace(/^~(?=\/|$)/, HOME));
-      if (!ruleCandidates.some((r) => r.path === p)) {
-        ruleCandidates.push({
-          scope: 'instruction',
-          label: p.startsWith(HOME + path.sep) ? '~/' + path.relative(HOME, p) : p,
-          path: p,
-        });
-      }
-    }
-  }
-  const rules = ruleCandidates
-    .filter((r) => fs.existsSync(r.path))
-    .map((r) => {
-      try { return { ...r, size: fs.statSync(r.path).size }; }
-      catch { return { ...r, size: 0 }; }
-    });
-
-  // Permissions（来自 opencode.json）
-  const permissions = Array.isArray(cfg.permissions)
-    ? cfg.permissions.map((p) => ({
-        action: String(p?.action || '*'),
-        resource: String(p?.resource || '*'),
-        effect: String(p?.effect || 'ask'),
-      }))
-    : [];
-
-  const git = await getGitInfo(safeCwd);
-
-  return {
-    ok: true,
-    cwd: safeCwd,
-    skills,
-    mcpServers,
-    permissions,
-    plugins: Array.isArray(cfg.plugins) ? cfg.plugins : [],
-    rules,
-    artifacts: [],
-    git,
-    configSummary: {
-      model: cfg.model || '',
-      defaultAgent: cfg.default_agent || 'build',
-      autoCompact: Boolean(cfg.compaction?.auto),
-      snapshots: Boolean(cfg.snapshots),
-      share: cfg.share || 'manual',
-    },
-  };
-}
-
-function listWorkspaceFiles(cwd, query = '') {
-  const safeCwd = isAllowedDir(cwd) && fs.existsSync(cwd) ? path.resolve(cwd) : DEFAULT_WORKSPACE;
-  const q = String(query || '').trim().toLowerCase();
-  const skipDirs = new Set(['node_modules', '.git', '.cache', 'dist', 'build', '__pycache__', '.next', 'target']);
-  const results = [];
-  let scanned = 0;
-  const MAX_SCAN = 450;
-
-  function walk(dir, depth) {
-    if (depth > 3 || scanned >= MAX_SCAN || results.length >= 60) return;
-    let ents;
-    try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
-    for (const ent of ents) {
-      if (scanned >= MAX_SCAN || results.length >= 60) break;
-      if (ent.name.startsWith('.') && ent.name !== '.env.example') continue;
-      const full = path.join(dir, ent.name);
-      const rel = path.relative(safeCwd, full);
-      scanned++;
-      if (ent.isDirectory()) {
-        if (skipDirs.has(ent.name)) continue;
-        if (!q || rel.toLowerCase().includes(q)) results.push({ path: rel + '/', isDir: true });
-        walk(full, depth + 1);
-      } else if (ent.isFile()) {
-        if (!q || rel.toLowerCase().includes(q)) results.push({ path: rel, isDir: false });
-      }
-    }
-  }
-  walk(safeCwd, 0);
-  return { ok: true, cwd: safeCwd, files: results };
-}
-
-function runCmdCapture(bin, args, timeout = 5000) {
-  return new Promise((resolve) => {
-    execFile(bin, args, { timeout, maxBuffer: 64 * 1024 }, (err, stdout, stderr) => {
-      const out = `${stdout || ''}\n${stderr || ''}`.trim();
-      const hasAndroidErr = /(?:^|\n)\s*(?:Error:|Exception|Permission Denial|java\.lang\.|Activity not started|unable to resolve|does not exist|not allowed|blocked)/i.test(out);
-      if (err || hasAndroidErr) resolve({ ok: false, output: out || err?.message || '命令执行失败' });
-      else resolve({ ok: true, output: out });
-    });
-  });
-}
-
-function shellSingleQuote(str) {
-  return "'" + String(str).replace(/'/g, "'\\''") + "'";
-}
-
-async function openPathExternally(targetPath, isDir, mode) {
-  const amUser = /^\d+$/.test(process.env.TERMUX__USER_ID || '') ? process.env.TERMUX__USER_ID : '0';
-  if (mode === 'mt' || mode === 'mt-dir') {
-    const usePath = (mode === 'mt-dir' && !isDir) ? path.dirname(targetPath) : targetPath;
-    const useIsDir = mode === 'mt-dir' ? true : isDir;
-    const ext = path.extname(usePath).toLowerCase();
-    const mime = useIsDir ? 'application/octet-stream' : (MIME[ext] || 'application/octet-stream').split(';')[0];
-    const fileUri = 'file://' + encodeURI(usePath).replace(/#/g, '%23').replace(/\?/g, '%3F');
-    const amArgs = [
-      'start', '--user', amUser,
-      '-a', 'android.intent.action.VIEW',
-      '-f', '0x10000000',
-      '-n', 'bin.mt.plus/.OpenFileActivity',
-      '-d', fileUri,
-      '-t', mime,
-    ];
-    let r = await runCmdCapture('/data/data/com.termux/files/usr/bin/am', amArgs, 6000);
-    if (!r.ok && fs.existsSync(SU_BIN)) {
-      const suCmd = `/system/bin/am ${amArgs.map(shellSingleQuote).join(' ')}`;
-      r = await runCmdCapture(SU_BIN, ['-c', suCmd], 6000);
-    }
-    if (!r.ok) return { ok: false, error: '唤起 MT 管理器失败：' + (r.output || '未知错误') };
-    return { ok: true, mode, path: usePath, message: useIsDir ? '已在 MT 管理器中定位目录' : '已在 MT 管理器中打开' };
-  }
-  if (isDir) return { ok: false, error: '系统打开方式仅支持文件，文件夹请使用 MT 管理器打开' };
-  const flag = mode === 'chooser' ? '--chooser' : mode === 'share' ? '--send' : '--view';
-  const r = await runCmdCapture(TERMUX_OPEN_BIN, [flag, targetPath], 6000);
-  if (!r.ok) return { ok: false, error: '唤起外部应用失败：' + (r.output || 'termux-open 执行失败') };
-  const label = mode === 'chooser' ? '已弹出系统打开方式' : mode === 'share' ? '已唤起系统分享' : '已用系统默认应用打开';
-  return { ok: true, mode, path: targetPath, message: label };
-}
-
-// ---- ACP 子进程管理 & 协议桥接 ----
-function sendToClient(ws, obj) {
-  if (!ws || ws.readyState !== 1) return;
-  const text = typeof obj === 'string' ? obj : JSON.stringify(obj);
-  try { ws.send(text); } catch {}
-}
-
-function sendToClients(obj) {
-  const text = typeof obj === 'string' ? obj : JSON.stringify(obj);
-  for (const c of clients) {
-    if (c.readyState === 1) {
-      try { c.send(text); } catch {}
-    }
-  }
-}
-
-function autoApprovePermission(msg) {
-  const opts = msg.params?.options || [];
-  const allow = opts.find((o) => o.kind === 'allow_always') ||
-    opts.find((o) => String(o.kind || '').includes('allow')) ||
-    opts[0];
-  if (allow && ocProc && ocProc.stdin.writable) {
-    ocProc.stdin.write(JSON.stringify({
-      jsonrpc: '2.0',
-      id: msg.id,
-      result: { outcome: { outcome: 'selected', optionId: allow.optionId } },
-    }) + '\n');
-  }
-}
-
-function broadcastUsageUpdate(sid, targetWs = null) {
-  if (!sid) return null;
-  const u = readSessionUsage(sid);
-  if (u?.ok) {
-    const payload = { jsonrpc: '2.0', method: 'oc/usage_update', params: u };
-    if (targetWs) sendToClient(targetWs, payload);
-    else sendToClients(payload);
-  }
-  return u;
-}
-
-const ACTIVE_STREAM_UPDATES = new Set([
-  'agent_message_chunk',
-  'agent_thought_chunk',
-  'tool_call',
-  'tool_call_update',
-]);
-
-function handleOutgoingLine(line) {
-  let msg;
-  try { msg = JSON.parse(line); } catch {
-    sendToClients(line);
-    return;
-  }
-
-  // 1. 服务端主动发来的反向请求（如 session/request_permission）
-  if (msg.id != null && msg.method) {
-    if (msg.method === 'session/request_permission') {
-      const sid = msg.params?.sessionId || '';
-      if (clients.size === 0 && AUTO_APPROVE_FALLBACK) {
-        autoApprovePermission(msg);
-        return;
-      }
-      pendingServerReqs.set(msg.id, { method: msg.method, sessionId: sid, answered: false, msg });
-      sendToClients(line);
-      if (!isSessionVisibleInForeground(sid)) {
-        const tc = msg.params?.toolCall || {};
-        sendAndroidNotification({
-          id: `oc-perm-${(sid || 'global').slice(0, 10)}`,
-          title: 'OpenCode · 需要工具授权',
-          content: `请求执行 ${tc.name || tc.kind || '工具'}，点按返回确认`,
-          sessionId: sid,
-          priority: 'max',
-        });
-      }
-      return;
-    }
-    if (clients.size === 0) {
-      if (ocProc && ocProc.stdin.writable) {
-        ocProc.stdin.write(JSON.stringify({
-          jsonrpc: '2.0',
-          id: msg.id,
-          error: { code: -32601, message: 'No active client for ' + msg.method },
-        }) + '\n');
-      }
-      return;
-    }
-    pendingServerReqs.set(msg.id, { method: msg.method, sessionId: msg.params?.sessionId || '', answered: false, msg });
-    sendToClients(line);
-    return;
-  }
-
-  // 2. 服务端对客户端请求的响应（定向还原 origId 仅发给发起客户端，彻底消灭多端撞号串台）
-  if (msg.id != null && !msg.method) {
-    const bridgeId = msg.id;
-    const req = pendingClientReqs.get(bridgeId);
-    if (req) {
-      pendingClientReqs.delete(bridgeId);
-      if (req.method === 'session/load' && req.sessionId) {
-        const loadSid = req.sessionId;
-        const loadWs = req.ws;
-        setTimeout(() => removeLoadingSession(loadSid, loadWs), 250);
-      }
-      if (req.ws && req.ws.readyState === 1) {
-        sendToClient(req.ws, { ...msg, id: req.origId });
-      }
-    }
-
-    if (pendingPrompts.has(bridgeId)) {
-      const sid = pendingPrompts.get(bridgeId);
-      pendingPrompts.delete(bridgeId);
-      const t = getOrCreateTurn(sid);
-      if (t.activePromptIds) t.activePromptIds.delete(bridgeId);
-      if (t.activePromptIds && t.activePromptIds.size > 0) {
-        return;
-      }
-      t.busy = false;
-      t.cancelling = false;
-      t.completedAt = Date.now();
-      t.error = msg.error ? (msg.error.message || JSON.stringify(msg.error)) : null;
-      const stopReason = msg.result?.stopReason || '';
-
-      const usageStats = broadcastUsageUpdate(sid);
-      setTimeout(() => { try { broadcastUsageUpdate(sid); } catch {} }, 600);
-
-      sendToClients({
-        jsonrpc: '2.0',
-        method: 'oc/turn_done',
-        params: {
-          sessionId: sid,
-          turnId: t.turnId || '',
-          seq: t.seq || 0,
-          stopReason,
-          error: t.error,
-          usage: msg.result?.usage || null,
-          usageStats: usageStats?.ok ? usageStats : null,
-        },
-      });
-
-      const durSec = t.startedAt ? Math.round((Date.now() - t.startedAt) / 1000) : 0;
-      if (stopReason === 'cancelled') {
-        // 用户主动停止，不推送错误通知
-      } else if (t.error) {
-        sendAndroidNotification({
-          id: `oc-done-${sid.slice(0, 10)}`,
-          title: 'OpenCode · 任务出错',
-          content: `[${getSessionTitleQuick(sid)}] ${cleanPreview(t.error, 120)}`,
-          sessionId: sid,
-          priority: 'high',
-        });
-      } else if (durSec >= notifyConfig.minDurationSec) {
-        sendAndroidNotification({
-          id: `oc-done-${sid.slice(0, 10)}`,
-          title: 'OpenCode · 回复完成',
-          content: `[${getSessionTitleQuick(sid)}] ${t.lastReplyPreview || `耗时 ${durSec} 秒，已完成回复`}`,
-          sessionId: sid,
-          priority: 'high',
-        });
-      }
-    }
-    return;
-  }
-
-  // 3. 服务端主动推送的 session/update 通知
-  if (msg.method === 'session/update' && msg.params?.sessionId && msg.params?.update) {
-    lastActivityAt = Date.now();
-    const sid = msg.params.sessionId;
-    const upd = msg.params.update;
-
-    if (upd.sessionUpdate === 'usage_update' && Number(upd.size) > 0) {
-      sessionContextLimits.set(sid, Number(upd.size));
-    }
-
-    const t = sessionTurns.get(sid);
-    const loadWaiters = loadingSessions.get(sid);
-
-    // 若会话非忙碌且有客户端正在 session/load 回放历史，仅定向推送给回放客户端，避免污染其他标签页
-    if ((!t || !t.busy) && loadWaiters && loadWaiters.size > 0) {
-      for (const targetWs of loadWaiters) {
-        sendToClient(targetWs, line);
-      }
-      return;
-    }
-
-    // 若收到活跃流式 chunk 但桥接层未标记 busy（例如外部触发或状态恢复），自动拉回 busy 态
-    if ((!t || !t.busy) && ACTIVE_STREAM_UPDATES.has(upd.sessionUpdate)) {
-      const recovered = getOrCreateTurn(sid);
-      recovered.busy = true;
-      if (!recovered.startedAt) recovered.startedAt = Date.now();
-    }
-
-    const curTurn = sessionTurns.get(sid);
-    if (curTurn && curTurn.busy) {
-      const { seq, turnId } = appendTurnUpdate(sid, upd);
-      msg.params._seq = seq;
-      msg.params._turnId = turnId;
-      sendToClients(msg);
-      return;
-    }
-    sendToClients(line);
-    return;
-  }
-
-  sendToClients(line);
-}
-
-function handleClientLine(line, ws) {
-  let msg;
-  try { msg = JSON.parse(line); } catch { return; }
-
-  if (msg.method === 'oc/ping' || msg.method === 'agy/ping') {
-    sendToClient(ws, {
-      jsonrpc: '2.0',
-      id: msg.id ?? null,
-      method: msg.method === 'agy/ping' ? 'agy/pong' : 'oc/pong',
-    });
-    return;
-  }
-
-  if (msg.method === 'oc/client_state' || msg.method === 'agy/client_state') {
-    if (ws) {
-      const prevSid = ws.activeSessionId;
-      if (typeof msg.params?.visible === 'boolean') ws.clientVisible = msg.params.visible;
-      if (typeof msg.params?.sessionId === 'string') ws.activeSessionId = msg.params.sessionId;
-      if (typeof msg.params?.autoApprove === 'boolean') ws.autoApprove = msg.params.autoApprove;
-      if (ws.clientVisible && ws.activeSessionId) {
-        dismissAndroidNotification(ws.activeSessionId);
-      }
-      if (ws.activeSessionId && ws.activeSessionId !== prevSid) {
-        broadcastUsageUpdate(ws.activeSessionId, ws);
-      }
-    }
-    return;
-  }
-
-  // 客户端回复服务端反向请求（如 session/request_permission）：去重后只转发首份回包
-  if (msg.id != null && !msg.method) {
-    const entry = pendingServerReqs.get(msg.id);
-    if (!entry || entry.answered) return;
-    entry.answered = true;
-    pendingServerReqs.delete(msg.id);
-    if (ocProc && ocProc.stdin.writable) ocProc.stdin.write(line + '\n');
-    return;
-  }
-
-  lastActivityAt = Date.now();
-
-  // session/cancel：按 ACP 规范必须作为无 id 的 JSON-RPC Notification 转发（同时兼容旧前端误发带 id 的请求）
-  if (msg.method === 'session/cancel') {
-    const sid = msg.params?.sessionId || '';
-    if (sid) {
-      const t = sessionTurns.get(sid);
-      if (t) t.cancelling = true;
-      log('转发 session/cancel 通知:', sid);
-    }
-    const notif = { jsonrpc: '2.0', method: 'session/cancel', params: msg.params || {} };
-    if (ocProc && ocProc.stdin.writable) {
-      ocProc.stdin.write(JSON.stringify(notif) + '\n');
-    } else {
-      log('opencode acp 未运行，丢弃 session/cancel');
-    }
-    if (msg.id != null) {
-      sendToClient(ws, { jsonrpc: '2.0', id: msg.id, result: { ok: true } });
-    }
-    return;
-  }
-
-  // 其他无 id Notification：直接透传
-  if (msg.id == null && msg.method) {
-    if (ocProc && ocProc.stdin.writable) ocProc.stdin.write(line + '\n');
-    else log('opencode acp 未运行，丢弃一条通知:', msg.method);
-    return;
-  }
-
-  // 带 id 的客户端 RPC 请求：重映射为全局唯一 bridgeId，防止多客户端 ID 撞车
-  if (msg.id != null && msg.method) {
-    if (!ocProc || !ocProc.stdin.writable) {
-      log('opencode acp 未运行，拒绝请求:', msg.method);
-      sendToClient(ws, {
-        jsonrpc: '2.0',
-        id: msg.id,
-        error: { code: -32000, message: 'opencode acp 尚未就绪，请稍后重试' },
-      });
-      return;
-    }
-    const bridgeId = ++bridgeRpcSeq;
-    const sid = msg.params?.sessionId || '';
-    pendingClientReqs.set(bridgeId, { ws, origId: msg.id, method: msg.method, sessionId: sid });
-
-    if (msg.method === 'session/load' && sid) {
-      addLoadingSession(sid, ws);
-    } else if (msg.method === 'session/prompt' && sid) {
-      pendingPrompts.set(bridgeId, sid);
-      const prevTurn = sessionTurns.get(sid);
-      if (prevTurn && prevTurn.busy) {
-        if (!prevTurn.activePromptIds) prevTurn.activePromptIds = new Set();
-        prevTurn.activePromptIds.add(bridgeId);
-      } else {
-        sessionTurns.set(sid, {
-          turnId: `${Date.now()}-${++turnSeqCounter}`,
-          busy: true,
-          cancelling: false,
-          activePromptIds: new Set([bridgeId]),
-          startedAt: Date.now(),
-          completedAt: 0,
-          lastReactiveAt: 0,
-          error: null,
-          seq: 0,
-          minSeq: 1,
-          updates: [],
-          lastReplyPreview: '',
-          lastStreamedTail: '',
-        });
-      }
-      dismissAndroidNotification(sid);
-    }
-
-    const forwarded = { ...msg, id: bridgeId };
-    ocProc.stdin.write(JSON.stringify(forwarded) + '\n');
-  }
-}
-
-function startOpenCodeAcp() {
-  if (ocProc) return;
-  const child = spawn(OPENCODE_BIN, ['acp'], {
-    stdio: ['pipe', 'pipe', 'pipe'],
-    env: { ...process.env },
-  });
-  ocProc = child;
-  log('opencode acp 已启动 pid=' + child.pid);
-
-  child.stdout.on('data', (d) => {
-    ocBuf += d.toString('utf8');
-    let idx;
-    while ((idx = ocBuf.indexOf('\n')) >= 0) {
-      const line = ocBuf.slice(0, idx).trim();
-      ocBuf = ocBuf.slice(idx + 1);
-      if (line) handleOutgoingLine(line);
-    }
-  });
-
-  child.stderr.on('data', (d) => {
-    const s = d.toString('utf8').trim();
-    if (s) log('opencode stderr:', s.slice(0, 300));
-  });
-
-  child.on('exit', (code, sig) => {
-    log('opencode acp 退出 code=' + code + ' sig=' + sig);
-    ocProc = null;
-    pendingServerReqs.clear();
-    loadingSessions.clear();
-    for (const [bid, req] of pendingClientReqs.entries()) {
-      pendingClientReqs.delete(bid);
-      if (req.ws && req.ws.readyState === 1) {
-        sendToClient(req.ws, {
-          jsonrpc: '2.0',
-          id: req.origId,
-          error: { code: -32000, message: 'opencode acp 进程意外退出 (code=' + code + ', sig=' + sig + ')' },
-        });
-      }
-    }
-    for (const [rpcId, sid] of pendingPrompts.entries()) {
-      pendingPrompts.delete(rpcId);
-      const t = getOrCreateTurn(sid);
-      if (t.activePromptIds) t.activePromptIds.clear();
-      if (t.busy) {
-        t.busy = false;
-        t.cancelling = false;
-        t.completedAt = Date.now();
-        t.error = 'opencode acp 进程意外退出 (code=' + code + ', sig=' + sig + ')';
-        sendToClients({
-          jsonrpc: '2.0',
-          method: 'oc/turn_done',
-          params: { sessionId: sid, turnId: t.turnId || '', seq: t.seq || 0, error: t.error, usage: null },
-        });
-      }
-    }
-    if (!restarting) {
-      restarting = true;
-      restarts += 1;
-      const wait = Math.min(15000, 1000 * Math.max(1, restarts));
-      log('将在 ' + wait + 'ms 后重启 opencode acp');
-      setTimeout(() => { restarting = false; startOpenCodeAcp(); }, wait);
-    }
-  });
-}
-
-startOpenCodeAcp();
-
-// ---- HTTP 服务 ----
-const httpServer = http.createServer(async (req, res) => {
-  let urlObj;
-  let pathname;
-  try {
-    urlObj = new URL(req.url || '/', 'http://127.0.0.1:' + WEB_PORT);
-    pathname = decodeURIComponent(urlObj.pathname);
-  } catch {
-    return sendJson(res, 400, { ok: false, error: '非法请求路径或 URL 编码' });
-  }
-  const isApi = pathname.startsWith('/api/');
-  const isPost = req.method === 'POST';
-
-  if (!isTrustedRequest(req, isApi, isPost)) {
-    return sendJson(res, 403, { ok: false, error: '拒绝非本地来源请求' });
-  }
-
-  if (pathname === '/health') {
-    let activeTurns = 0;
-    for (const t of sessionTurns.values()) {
-      if (t.busy) activeTurns++;
-    }
-    const lastActivityAgoSec = Math.round((Date.now() - lastActivityAt) / 1000);
-    return sendJson(res, 200, {
-      ok: true,
-      engine: 'opencode-acp',
-      version: cachedVersion || 'v2',
-      pid: process.pid,
-      opencode: ocProc ? { pid: ocProc.pid, alive: true } : { alive: false },
-      clients: clients.size,
-      activeTurns,
-      busyTotal: activeTurns,
-      wakelockNeeded: activeTurns > 0 || lastActivityAgoSec < 300,
-      lastActivityAgoSec,
-      notifyEnabled: Boolean(notifyConfig.androidEnabled && termuxNotifyAvailable),
-      termuxNotifyAvailable,
-      restarts,
-      uptimeSec: Math.round((Date.now() - startedAt) / 1000),
-      defaultWorkspace: DEFAULT_WORKSPACE,
-    });
-  }
-
-  if (pathname === '/api/notify/config') {
-    if (isPost) {
-      try {
-        const body = await readJsonBody(req);
-        const saved = saveNotifyConfig(body);
-        return sendJson(res, 200, { ok: true, config: saved, termuxNotifyAvailable });
-      } catch (e) {
-        return sendJson(res, 400, { ok: false, error: e.message });
-      }
-    }
-    return sendJson(res, 200, { ok: true, config: notifyConfig, termuxNotifyAvailable });
-  }
-
-  if (pathname === '/api/notify/test' && isPost) {
-    let body = {};
-    try { body = await readJsonBody(req); } catch {}
-    const sid = typeof body.sessionId === 'string' ? body.sessionId : '';
-    const r = await sendAndroidNotification({
-      id: 'oc-test',
-      title: 'OpenCode · 测试通知',
-      content: 'OpenCode 移动工作台通知链路正常，点按可返回对话',
-      sessionId: sid,
-      priority: 'high',
-      force: true,
-    });
-    return sendJson(res, r.ok ? 200 : 500, r);
-  }
-
-  if (pathname === '/api/notify/ack' && isPost) {
-    let body = {};
-    try { body = await readJsonBody(req); } catch {}
-    if (typeof body.sessionId === 'string' && body.sessionId) {
-      dismissAndroidNotification(body.sessionId);
-    }
-    return sendJson(res, 200, { ok: true });
-  }
-
-  if (pathname === '/api/providers' || pathname === '/api/quota') {
-    const force = urlObj.searchParams.get('force') === '1';
-    const data = await getProvidersSnapshot(force);
-    return sendJson(res, 200, data);
-  }
-
-  if (pathname === '/api/server/restart' && isPost) {
-    let body = {};
-    try { body = await readJsonBody(req); } catch {}
-    const force = Boolean(body?.force);
-    let activeTurns = 0;
-    for (const t of sessionTurns.values()) {
-      if (t.busy) activeTurns++;
-    }
-    if (activeTurns > 0 && !force) {
-      return sendJson(res, 409, { ok: false, busyTotal: activeTurns, error: `仍有 ${activeTurns} 个进行中任务，请先等待完成或确认强制重启` });
-    }
-    const restartCandidates = [
-      process.env.OPENCODE_RESTART_SCRIPT,
-      path.join(SCRIPT_DIR, 'scripts/opencode-mobile'),
-      path.join(HOME, 'bin/opencode-acp-ui'),
-    ].filter(Boolean);
-    const restartScript = restartCandidates.find((p) => fs.existsSync(p));
-    if (!restartScript) {
-      return sendJson(res, 404, { ok: false, error: '未找到重启脚本（请确认 scripts/opencode-mobile 存在）' });
-    }
-    sendJson(res, 200, { ok: true, message: '正在重启 OpenCode ACP 桥接服务…' });
-    setTimeout(() => {
-      try {
-        const child = spawn('setsid', [restartScript, '--restart'], {
-          detached: true,
-          stdio: 'ignore',
-          env: { ...process.env, OPENCODE_ACP_NO_OPEN: '1' },
-        });
-        child.unref();
-      } catch (e) {
-        log('触发重启失败:', e.message);
-      }
-    }, 150);
-    return;
-  }
-
-  if (pathname === '/api/workspace/check') {
-    const raw = (urlObj.searchParams.get('path') || '').trim();
-    const resolved = path.resolve(raw.replace(/^~(?=\/|$)/, HOME));
-    if (!raw || !isAllowedDir(resolved)) {
-      return sendJson(res, 400, { ok: false, error: '路径必须在 ~ 或共享存储目录下' });
-    }
-    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
-      return sendJson(res, 404, { ok: false, error: '目录不存在：' + resolved });
-    }
-    return sendJson(res, 200, { ok: true, path: resolved });
-  }
-
-  if (pathname === '/api/sessions') {
-    return sendJson(res, 200, getAllSessionsFromDb());
-  }
-
-  if (pathname === '/api/session/turn') {
-    const sid = urlObj.searchParams.get('sessionId') || '';
-    const afterSeq = Number(urlObj.searchParams.get('afterSeq') ?? urlObj.searchParams.get('since') ?? 0) || 0;
-    const t = sessionTurns.get(sid);
-    if (!t) {
-      return sendJson(res, 200, {
-        ok: true,
-        found: false,
-        turnId: '',
-        busy: false,
-        promptBusy: false,
-        bgWaiting: false,
-        bgRunning: false,
-        bgTaskCount: 0,
-        bgTasks: [],
-        lastReactiveAt: 0,
-        seq: 0,
-        minSeq: 1,
-        afterSeq,
-        truncated: false,
-        updates: [],
-      });
-    }
-    const minSeq = t.minSeq || 1;
-    const truncated = afterSeq > 0 && minSeq > afterSeq + 1;
-    const updates = t.updates.filter((u) => u.seq > afterSeq);
-    return sendJson(res, 200, {
-      ok: true,
-      found: true,
-      turnId: t.turnId || '',
-      busy: Boolean(t.busy),
-      promptBusy: Boolean(t.busy),
-      bgWaiting: false,
-      bgRunning: false,
-      bgTaskCount: 0,
-      bgTasks: [],
-      startedAt: t.startedAt,
-      completedAt: t.completedAt,
-      lastReactiveAt: 0,
-      lastReplyPreview: t.lastReplyPreview || '',
-      error: t.error,
-      seq: t.seq,
-      minSeq,
-      afterSeq,
-      truncated,
-      updates,
-    });
-  }
-
-  if (pathname === '/api/session/usage') {
-    const sid = urlObj.searchParams.get('sessionId') || '';
-    return sendJson(res, 200, readSessionUsage(sid));
-  }
-
-  if (pathname === '/api/workspace/env') {
-    const cwd = urlObj.searchParams.get('cwd') || DEFAULT_WORKSPACE;
-    const data = await getWorkspaceEnv(cwd);
-    return sendJson(res, 200, data);
-  }
-
-  if (pathname === '/api/workspace/files') {
-    const cwd = urlObj.searchParams.get('cwd') || DEFAULT_WORKSPACE;
-    const q = urlObj.searchParams.get('q') || '';
-    return sendJson(res, 200, listWorkspaceFiles(cwd, q));
-  }
-
-  if (pathname === '/api/workspace/diff') {
-    const cwd = urlObj.searchParams.get('cwd') || DEFAULT_WORKSPACE;
-    const file = urlObj.searchParams.get('file') || '';
-    if (!isAllowedDir(cwd) || !fs.existsSync(path.join(cwd, '.git'))) {
-      return sendJson(res, 404, { ok: false, error: '当前目录不是 Git 仓库' });
-    }
-    const gitArgs = ['-C', path.resolve(cwd), 'diff', 'HEAD'];
-    if (file && !file.includes('..') && !path.isAbsolute(file)) gitArgs.push('--', file);
-    return execFile('git', gitArgs, { timeout: 2500, maxBuffer: 256 * 1024 }, (err, stdout) => {
-      let diff = String(stdout || '');
-      if (!diff && file && !file.includes('..') && !path.isAbsolute(file)) {
-        const target = path.resolve(cwd, file);
-        if (target.startsWith(path.resolve(cwd) + path.sep) && fs.existsSync(target) && fs.statSync(target).isFile()) {
-          const content = fs.readFileSync(target, 'utf8').slice(0, 80000);
-          diff = '--- /dev/null\n+++ b/' + file + '\n@@ -0,0 +1 @@\n' +
-            content.split('\n').map((l) => '+' + l).join('\n');
-        }
-      }
-      sendJson(res, 200, { ok: true, file, diff: diff.slice(0, 120000) });
-    });
-  }
-
-  if (pathname === '/api/workspace/read') {
-    const targetRaw = urlObj.searchParams.get('path') || '';
-    const check = resolveSafeWorkspacePath(targetRaw, { allowDir: false });
-    if (!check.ok) return sendJson(res, check.status, { ok: false, error: check.error });
-    const ext = path.extname(check.resolved).toLowerCase();
-    const wantText = urlObj.searchParams.get('rawText') === '1';
-    if (IMAGE_EXTS.has(ext) && !(ext === '.svg' && wantText)) {
-      return sendJson(res, 200, {
-        ok: true,
-        path: check.resolved,
-        isImage: true,
-        mime: MIME[ext] || 'image/png',
-        size: check.stat.size,
-        rawUrl: `/api/workspace/raw?path=${encodeURIComponent(check.resolved)}`,
-      });
-    }
-    const content = fs.readFileSync(check.resolved, 'utf8').slice(0, 120000);
-    return sendJson(res, 200, { ok: true, path: check.resolved, size: check.stat.size, content });
-  }
-
-  if (pathname === '/api/workspace/raw') {
-    const targetRaw = urlObj.searchParams.get('path') || '';
-    const download = urlObj.searchParams.get('download') === '1';
-    const check = resolveSafeWorkspacePath(targetRaw, { allowDir: false });
-    if (!check.ok) return sendJson(res, check.status, { ok: false, error: check.error });
-    return streamRawFile(res, check.resolved, check.stat, download);
-  }
-
-  if (pathname === '/api/workspace/open-external' && isPost) {
-    let body = {};
-    try { body = await readJsonBody(req); } catch (e) {
-      return sendJson(res, 400, { ok: false, error: e.message });
-    }
-    const mode = ['mt', 'mt-dir', 'system', 'chooser', 'share'].includes(body?.mode) ? body.mode : 'mt';
-    const check = resolveSafeWorkspacePath(body?.path || '', { allowDir: true });
-    if (!check.ok) return sendJson(res, check.status, { ok: false, error: check.error });
-    const result = await openPathExternally(check.resolved, check.isDir, mode);
-    return sendJson(res, result.ok ? 200 : 500, result);
-  }
-
-  // 静态资源托管
-  let rel = pathname;
-  if (rel === '/' || rel === '') rel = '/index.html';
-  const webRoot = path.resolve(WEB_DIR);
-  const file = path.resolve(webRoot, '.' + path.normalize('/' + rel));
-  if ((file !== webRoot && !file.startsWith(webRoot + path.sep)) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
-    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end('not found');
-    return;
-  }
-  const ext = path.extname(file).toLowerCase();
-  const headers = { 'Content-Type': MIME[ext] || 'application/octet-stream' };
-  if (ext === '.html' || ext === '.js' || ext === '.css' || rel === '/sw.js') {
-    headers['Cache-Control'] = 'no-cache';
-  }
+  headers['content-length'] = st.size;
   res.writeHead(200, headers);
-  fs.createReadStream(file).pipe(res);
-});
-
-function splitJsonLines(text) {
-  try {
-    const v = JSON.parse(text);
-    if (Array.isArray(v)) return v.map((x) => JSON.stringify(x));
-    return [text];
-  } catch {
-    return text.split('\n').map((s) => s.trim()).filter(Boolean);
+  if (isHead) {
+    res.end();
+    return true;
   }
+  fs.createReadStream(filePath).on('error', () => res.destroy()).pipe(res);
+  return true;
 }
 
-function onClientDisconnect(ws) {
-  const wasIn = clients.delete(ws);
-  cleanupClientTracking(ws);
-  if (wasIn) log('客户端断开，当前 ' + clients.size + ' 个');
-  if (clients.size === 0 && AUTO_APPROVE_FALLBACK) {
-    for (const [reqId, entry] of pendingServerReqs.entries()) {
-      if (!entry.answered && entry.method === 'session/request_permission') {
-        entry.answered = true;
-        pendingServerReqs.delete(reqId);
-        autoApprovePermission(entry.msg);
+function checkUpstreamTcp(upstream, timeoutMs = 500) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let sock;
+    const done = (ok) => {
+      if (settled) return;
+      settled = true;
+      try { sock?.destroy(); } catch {}
+      resolve(ok);
+    };
+    try {
+      sock = net.createConnection({ host: upstream.hostname, port: Number(upstream.port) || 4096 });
+    } catch {
+      return resolve(false);
+    }
+    sock.setTimeout(timeoutMs);
+    sock.once('connect', () => done(true));
+    sock.once('timeout', () => done(false));
+    sock.once('error', () => done(false));
+  });
+}
+
+function wakeClientJs() {
+  return `(() => {
+  if (window.__ocmWakeInit) return;
+  window.__ocmWakeInit = true;
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/_ocm/wake-sw.js', { scope: '/' }).catch(() => {});
+  }
+  const WAKE_URI = 'intent://wake?service=opencode#Intent;scheme=panelwidget;package=com.termux.panelwidget;end';
+  let banner = null;
+  let polling = null;
+  let wasDown = false;
+  let failCount = 0;
+
+  function ensureBanner() {
+    if (banner) return banner;
+    const style = document.createElement('style');
+    style.textContent = [
+      '#ocm-wake-banner{position:fixed;top:calc(env(safe-area-inset-top,0px) + 10px);left:50%;transform:translateX(-50%);',
+      'z-index:2147483000;display:flex;align-items:center;gap:10px;max-width:calc(100vw - 24px);',
+      'padding:8px 10px 8px 14px;border-radius:999px;background:rgba(28,24,22,0.92);color:#f7f3ee;',
+      'border:1px solid rgba(255,255,255,0.14);box-shadow:0 8px 28px rgba(0,0,0,0.28);',
+      'backdrop-filter:blur(12px);font:500 13px/1.3 system-ui,-apple-system,sans-serif;}',
+      '#ocm-wake-banner[hidden]{display:none!important;}',
+      '#ocm-wake-banner .ocm-wt{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+      '#ocm-wake-banner .ocm-wb,#ocm-wake-banner .ocm-wr{flex:none;height:30px;padding:0 12px;border-radius:999px;',
+      'display:inline-flex;align-items:center;justify-content:center;font-size:12px;font-weight:600;text-decoration:none;cursor:pointer;border:0;}',
+      '#ocm-wake-banner .ocm-wb{background:#d94e34;color:#fff;}',
+      '#ocm-wake-banner .ocm-wr{background:rgba(255,255,255,0.12);color:#f7f3ee;}',
+    ].join('');
+    document.head.appendChild(style);
+    const el = document.createElement('div');
+    el.id = 'ocm-wake-banner';
+    el.hidden = true;
+    el.innerHTML = '<span class="ocm-wt">OpenCode 后台已休眠</span>'
+      + '<a class="ocm-wb" href="' + WAKE_URI + '">一键唤醒</a>'
+      + '<button class="ocm-wr" type="button">重连</button>';
+    el.querySelector('.ocm-wb').addEventListener('click', () => {
+      el.querySelector('.ocm-wt').textContent = '正在唤醒后台，就绪后自动刷新…';
+      startFastPoll();
+    });
+    el.querySelector('.ocm-wr').addEventListener('click', () => checkNow(true));
+    document.body.appendChild(el);
+    banner = el;
+    return el;
+  }
+
+  function showBanner(msg) {
+    const el = ensureBanner();
+    el.querySelector('.ocm-wt').textContent = msg || 'OpenCode 后台已休眠';
+    el.hidden = false;
+    wasDown = true;
+  }
+
+  function hideBanner() {
+    if (banner) banner.hidden = true;
+  }
+
+  async function probeAll() {
+    try {
+      const r1 = await fetch('/healthz', { cache: 'no-store' });
+      if (!r1.ok) return false;
+      const r2 = await fetch('/_ocm/upstream-health', { cache: 'no-store' });
+      if (!r2.ok) return false;
+      const j2 = await r2.json();
+      return Boolean(j2 && j2.ok);
+    } catch {
+      return false;
+    }
+  }
+
+  async function checkNow(manual) {
+    if (document.visibilityState !== 'visible' && !manual) return;
+    const ok = await probeAll();
+    if (ok) {
+      failCount = 0;
+      if (wasDown) {
+        wasDown = false;
+        hideBanner();
+        location.reload();
+      }
+    } else {
+      failCount++;
+      if (manual || failCount >= 2) {
+        showBanner('OpenCode 后台已休眠');
       }
     }
   }
-}
 
-function attachWsHandlers(ws, label) {
-  ws.missedPongs = 0;
-  ws.lastSeenAt = Date.now();
-  ws.clientVisible = true;
-  ws.activeSessionId = '';
-  ws.autoApprove = true;
-  ws.on('pong', () => { ws.missedPongs = 0; ws.lastSeenAt = Date.now(); });
-  clients.add(ws);
-  log(label + '，当前 ' + clients.size + ' 个');
+  function startFastPoll() {
+    if (polling) clearInterval(polling);
+    let n = 0;
+    polling = setInterval(async () => {
+      n++;
+      if (n > 20) { clearInterval(polling); polling = null; return; }
+      if (document.hidden) return;
+      if (await probeAll()) {
+        clearInterval(polling);
+        polling = null;
+        location.reload();
+      }
+    }, 1200);
+  }
 
-  ws.on('message', (data) => {
-    ws.missedPongs = 0;
-    ws.lastSeenAt = Date.now();
-    const text = data.toString('utf8').trim();
-    if (!text) return;
-    for (const line of splitJsonLines(text)) {
-      handleClientLine(line, ws);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      failCount = 1;
+      checkNow(false);
     }
   });
-  ws.on('close', () => onClientDisconnect(ws));
-  ws.on('error', () => onClientDisconnect(ws));
+  setInterval(() => {
+    if (document.visibilityState === 'visible') checkNow(false);
+  }, 15000);
+})();
+`;
 }
 
-const wss = new WebSocketServer({ server: httpServer, path: '/acp' });
-wss.on('connection', (ws) => attachWsHandlers(ws, '客户端接入'));
+function wakeSwJs() {
+  const wakeUri = 'intent://wake?service=opencode#Intent;scheme=panelwidget;package=com.termux.panelwidget;end';
+  const offlineHtml = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>OpenCode 已休眠</title>
+<style>
+:root{color-scheme:light dark}
+body{margin:0;min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:24px;
+font-family:system-ui,-apple-system,sans-serif;background:#f7f2eb;color:#1e1b18}
+@media(prefers-color-scheme:dark){body{background:#141210;color:#f3ede4}.card{background:#1e1b18!important;border-color:rgba(255,255,255,.1)!important}}
+.card{width:100%;max-width:360px;padding:28px 22px;border-radius:22px;background:#fffaf3;
+border:1px solid rgba(30,27,24,.1);box-shadow:0 16px 40px rgba(0,0,0,.1);text-align:center}
+h1{margin:0 0 8px;font-size:20px}
+p{margin:0 0 22px;font-size:14px;opacity:.75;line-height:1.55}
+.btn{display:flex;align-items:center;justify-content:center;height:46px;border-radius:999px;
+background:#d94e34;color:#fff;font-size:15px;font-weight:600;text-decoration:none;margin-bottom:10px}
+.sub{display:flex;align-items:center;justify-content:center;width:100%;height:42px;border-radius:999px;
+background:transparent;border:1px solid rgba(128,128,128,.28);color:inherit;font-size:14px;cursor:pointer}
+.hint{margin-top:14px;font-size:12px;opacity:.6}
+</style></head><body><main class="card">
+<h1>OpenCode 已休眠省电</h1>
+<p>后台空闲超时已退出，不用回桌面，点下面按钮就能原地恢复并自动进入。</p>
+<a id="wake" class="btn" href="${wakeUri}">一键唤醒 OpenCode</a>
+<button id="retry" class="sub" type="button">直接刷新重试</button>
+<div id="hint" class="hint">正在等待本地服务响应…</div>
+</main><script>
+const h=document.getElementById('hint');
+function probe(){fetch('/healthz',{cache:'no-store'}).then(r=>{if(r.ok)location.reload()}).catch(()=>{})}
+document.getElementById('wake').addEventListener('click',()=>{h.textContent='已发出唤醒指令，就绪后会自动进入…';});
+document.getElementById('retry').addEventListener('click',()=>location.reload());
+setInterval(()=>{if(!document.hidden)probe()},1200);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)probe()});
+</script></body></html>`;
 
-httpServer.listen(WEB_PORT, '127.0.0.1', () => log('OpenCode Mobile Web http://127.0.0.1:' + WEB_PORT + '/'));
-
-const wsHttp = http.createServer((req, res) => {
-  if (req.url === '/health') {
-    return sendJson(res, 200, { ok: true, clients: clients.size, opencode: !!ocProc });
-  }
-  res.writeHead(426, { 'Content-Type': 'text/plain' });
-  res.end('upgrade required');
+  return `const OFFLINE_HTML = ${JSON.stringify(offlineHtml)};
+self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
+self.addEventListener('fetch', (e) => {
+  if (e.request.mode !== 'navigate') return;
+  e.respondWith(
+    fetch(e.request).catch(() => new Response(OFFLINE_HTML, {
+      status: 200,
+      headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' },
+    }))
+  );
 });
-const wss2 = new WebSocketServer({ server: wsHttp });
-wss2.on('connection', (ws) => attachWsHandlers(ws, '客户端接入(WS 端口)'));
-wsHttp.listen(WS_PORT, '127.0.0.1', () => log('OpenCode ACP WS ws://127.0.0.1:' + WS_PORT));
-
-setInterval(() => {
-  for (const c of clients) {
-    if ((c.missedPongs || 0) >= 20) {
-      try { c.terminate(); } catch {}
-      clients.delete(c);
-      continue;
-    }
-    c.missedPongs = (c.missedPongs || 0) + 1;
-    try { c.ping(); } catch {}
-  }
-}, 30000);
-
-function gracefulShutdown() {
-  try { httpServer.close(); } catch {}
-  try { wsHttp.close(); } catch {}
-  if (ocProc) {
-    try { ocProc.kill('SIGTERM'); } catch {}
-  }
-  process.exit(0);
+`;
 }
-process.on('SIGTERM', gracefulShutdown);
-process.on('SIGINT', gracefulShutdown);
+
+function serveStatic(req, res, pathname) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    sendText(res, 405, 'Method Not Allowed\n', { allow: 'GET, HEAD' });
+    return;
+  }
+
+  const distIndex = path.join(DIST_DIR, 'index.html');
+  const distReady = !!statFile(distIndex);
+
+  if (!distReady) {
+    const body = Buffer.from(notBuiltPage(), 'utf8');
+    res.writeHead(503, {
+      'content-type': 'text/html; charset=utf-8',
+      'content-length': body.length,
+      'cache-control': 'no-cache',
+      'retry-after': '5',
+    });
+    res.end(req.method === 'HEAD' ? undefined : body);
+    return;
+  }
+
+  const target = safeResolve(pathname);
+  if (target && target !== DIST_DIR) {
+    const rel = path.relative(DIST_DIR, target);
+    if (serveFile(req, res, target, rel)) return;
+  }
+
+  const isAssetPath = pathname.startsWith('/_assets/');
+  const hasExt = path.posix.extname(pathname) !== '';
+
+  if (!isAssetPath && !hasExt) {
+    // SPA fallback
+    if (serveFile(req, res, distIndex, 'index.html')) return;
+  }
+
+  // 目录请求回落 index.html（如 /）
+  if (pathname === '/' || pathname === '') {
+    if (serveFile(req, res, distIndex, 'index.html')) return;
+  }
+
+  sendText(res, 404, 'Not Found\n');
+}
+
+/* ---------------- 路由 ---------------- */
+
+const server = http.createServer((req, res) => {
+  let pathname = '/';
+  try {
+    pathname = new URL(req.url, 'http://localhost').pathname;
+  } catch {
+    pathname = '/';
+  }
+
+  if (pathname === '/healthz') {
+    const upstream = resolveUpstream();
+    const payload = {
+      ok: true,
+      port: PORT,
+      host: HOST,
+      upstream: upstream.href,
+      distReady: !!statFile(path.join(DIST_DIR, 'index.html')),
+      autoAuth: AUTO_AUTH,
+      version: VERSION,
+      compactConfig: true,
+      translate: translator.getStatus(),
+    };
+    const body = Buffer.from(JSON.stringify(payload), 'utf8');
+    res.writeHead(200, {
+      'content-type': 'application/json; charset=utf-8',
+      'content-length': body.length,
+      'cache-control': 'no-store',
+    });
+    res.end(req.method === 'HEAD' ? undefined : body);
+    return;
+  }
+
+  if (pathname === '/_ocm/upstream-health') {
+    const upstream = resolveUpstream();
+    checkUpstreamTcp(upstream).then((ok) => sendJson(res, 200, { ok }));
+    return;
+  }
+
+  if (pathname === '/_ocm/wake-client.js') {
+    const body = Buffer.from(wakeClientJs(), 'utf8');
+    res.writeHead(200, {
+      'content-type': 'text/javascript; charset=utf-8',
+      'content-length': body.length,
+      'cache-control': 'no-cache',
+    });
+    res.end(req.method === 'HEAD' ? undefined : body);
+    return;
+  }
+
+  if (pathname === '/_ocm/wake-sw.js') {
+    const body = Buffer.from(wakeSwJs(), 'utf8');
+    res.writeHead(200, {
+      'content-type': 'text/javascript; charset=utf-8',
+      'content-length': body.length,
+      'cache-control': 'no-cache',
+      'service-worker-allowed': '/',
+    });
+    res.end(req.method === 'HEAD' ? undefined : body);
+    return;
+  }
+
+  if (pathname === '/_ocm/compact-config') {
+    handleCompactConfig(req, res);
+    return;
+  }
+
+  if (pathname.startsWith('/_ocm/translate/')) {
+    handleTranslateRoute(req, res, pathname);
+    return;
+  }
+
+  if (isProxyPath(pathname)) {
+    proxyHttp(req, res);
+    return;
+  }
+
+  serveStatic(req, res, pathname);
+});
+
+server.on('upgrade', (req, socket, head) => {
+  socket.on('error', () => {});
+  try {
+    proxyUpgrade(req, socket, head);
+  } catch {
+    socket.destroy();
+  }
+});
+
+server.on('clientError', (err, socket) => {
+  if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+  else socket.destroy();
+});
+
+server.on('error', (err) => {
+  if (err && err.code === 'EADDRINUSE') {
+    console.error(`端口 ${PORT} 已被占用，无法启动。`);
+    process.exit(3);
+  }
+  console.error('服务错误：' + (err && err.code ? err.code : 'unknown'));
+  process.exit(1);
+});
+
+server.listen(PORT, HOST, () => {
+  log(`opencode-mobile-web ${VERSION} 已启动: http://${HOST}:${PORT} -> ${resolveUpstream().href} (autoAuth=${AUTO_AUTH})`);
+});
+
+/* ---------------- 优雅退出 ---------------- */
+
+let shuttingDown = false;
+function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  log(`收到 ${signal}，正在关闭…`);
+  const done = () => {
+    try { translator.close(); } catch {}
+    log('已关闭。');
+    process.exit(0);
+  };
+  const timer = setTimeout(() => {
+    try {
+      server.closeAllConnections?.();
+    } catch {}
+    done();
+  }, 3000);
+  timer.unref?.();
+  server.close(() => {
+    clearTimeout(timer);
+    done();
+  });
+  try {
+    server.closeIdleConnections?.();
+  } catch {}
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));

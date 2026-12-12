@@ -1,0 +1,1 @@
+var e=`/_assets/staplebops-07-cqQEvbIf.aac`;export{e as default};

@@ -1,0 +1,1 @@
+var e=`/_assets/bip-bop-06-BuvNosjK.aac`;export{e as default};

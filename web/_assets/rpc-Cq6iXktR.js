@@ -1,0 +1,1 @@
+import{l as e}from"./index-C_niMwDx.js";export{e as Rpc};
